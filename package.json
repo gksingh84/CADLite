@@ -1,0 +1,42 @@
+{
+  "name": "cad-lite",
+  "private": false,
+  "version": "0.1.0-stage1",
+  "license": "GPL-3.0-or-later",
+  "description": "Offline browser-based 2D CAD application (Vue 3 + TypeScript + Vite + MLightCAD) — V1: DWG Open + DXF Save",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "copy:workers": "node scripts/copy-local-workers.mjs"
+  },
+  "dependencies": {
+    "@mlightcad/cad-simple-viewer": "1.9.0",
+    "@mlightcad/data-model": "1.16.31",
+    "@mlightcad/libredwg-converter": "3.16.31",
+    "@mlightcad/mtext-parser": "1.5.8",
+    "@mlightcad/mtext-renderer": "0.13.19",
+    "@mlightcad/three-renderer": "1.9.0",
+    "@velipso/polybool": "1.1.1",
+    "idb": "^8.0.3",
+    "lodash-es": "4.17.21",
+    "three": "0.186.1",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@types/lodash-es": "^4.17.12",
+    "@types/node": "^22.10.0",
+    "@types/three": "^0.186.0",
+    "@vitejs/plugin-vue": "^5.2.3",
+    "dejavu-fonts-ttf": "^2.37.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vite-plugin-pwa": "^0.21.2",
+    "vitest": "^3.0.7",
+    "vue-tsc": "^2.2.8"
+  }
+}

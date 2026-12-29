@@ -1,0 +1,634 @@
+// Offline AC1015 engineering test fixture containing ALL 12 required Stage 1 entity types:
+// LINE, LWPOLYLINE, CIRCLE, ARC, ELLIPSE, SPLINE, TEXT, MTEXT, DIMENSION, HATCH, BLOCK, INSERT
+// plus one CUSTOM_STRUCT_PROXY entity to verify unsupported-entity detection & KI-010 warning.
+export const ENGINEERING_SAMPLE_NAME = 'rcc-footing-F1-all-entities.dxf'
+
+export const ENGINEERING_SAMPLE_DXF = `  0
+SECTION
+  2
+HEADER
+  9
+$ACADVER
+  1
+AC1015
+  9
+$INSUNITS
+ 70
+4
+  9
+$EXTMIN
+ 10
+-1000.0
+ 20
+-800.0
+ 30
+0.0
+  9
+$EXTMAX
+ 10
+3600.0
+ 20
+2800.0
+ 30
+0.0
+  0
+ENDSEC
+  0
+SECTION
+  2
+TABLES
+  0
+TABLE
+  2
+LAYER
+ 70
+8
+  0
+LAYER
+  2
+0
+ 70
+0
+ 62
+7
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+S-GRID
+ 70
+0
+ 62
+8
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+S-CONCRETE
+ 70
+0
+ 62
+3
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+S-COLUMN
+ 70
+0
+ 62
+1
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+S-REBAR
+ 70
+0
+ 62
+5
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+S-HATCH
+ 70
+0
+ 62
+8
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+S-DIM
+ 70
+0
+ 62
+6
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+S-TEXT
+ 70
+0
+ 62
+2
+  6
+CONTINUOUS
+  0
+ENDTAB
+  0
+ENDSEC
+  0
+SECTION
+  2
+BLOCKS
+  0
+BLOCK
+  5
+200
+  8
+0
+  2
+REBAR_MARK
+ 70
+0
+ 10
+0.0
+ 20
+0.0
+ 30
+0.0
+  3
+REBAR_MARK
+  1
+
+  0
+CIRCLE
+  5
+201
+  8
+S-REBAR
+ 10
+0.0
+ 20
+0.0
+ 30
+0.0
+ 40
+18.0
+  0
+LINE
+  5
+202
+  8
+S-REBAR
+ 10
+-26.0
+ 20
+0.0
+ 30
+0.0
+ 11
+26.0
+ 21
+0.0
+ 31
+0.0
+  0
+LINE
+  5
+203
+  8
+S-REBAR
+ 10
+0.0
+ 20
+-26.0
+ 30
+0.0
+ 11
+0.0
+ 21
+26.0
+ 31
+0.0
+  0
+ENDBLK
+  5
+204
+  8
+0
+  0
+ENDSEC
+  0
+SECTION
+  2
+ENTITIES
+  0
+LINE
+  5
+100
+  8
+S-GRID
+ 10
+-600.0
+ 20
+1000.0
+ 30
+0.0
+ 11
+2600.0
+ 21
+1000.0
+ 31
+0.0
+  0
+LINE
+  5
+101
+  8
+S-GRID
+ 10
+1000.0
+ 20
+-600.0
+ 30
+0.0
+ 11
+1000.0
+ 21
+2600.0
+ 31
+0.0
+  0
+LWPOLYLINE
+  5
+102
+  8
+S-CONCRETE
+ 90
+4
+ 70
+1
+ 10
+0.0
+ 20
+0.0
+ 10
+2000.0
+ 20
+0.0
+ 10
+2000.0
+ 20
+2000.0
+ 10
+0.0
+ 20
+2000.0
+  0
+LWPOLYLINE
+  5
+103
+  8
+S-COLUMN
+ 90
+4
+ 70
+1
+ 10
+800.0
+ 20
+800.0
+ 10
+1200.0
+ 20
+800.0
+ 10
+1200.0
+ 20
+1200.0
+ 10
+800.0
+ 20
+1200.0
+  0
+CIRCLE
+  5
+104
+  8
+S-REBAR
+ 10
+880.0
+ 20
+880.0
+ 30
+0.0
+ 40
+20.0
+  0
+ARC
+  5
+105
+  8
+S-REBAR
+ 10
+1000.0
+ 20
+1000.0
+ 30
+0.0
+ 40
+340.0
+ 50
+0.0
+ 51
+90.0
+  0
+ELLIPSE
+  5
+106
+  8
+S-REBAR
+ 10
+2750.0
+ 20
+1000.0
+ 30
+0.0
+ 11
+250.0
+ 21
+0.0
+ 31
+0.0
+ 40
+0.45
+ 41
+0.0
+ 42
+6.283185307179586
+  0
+SPLINE
+  5
+107
+  8
+S-REBAR
+ 70
+8
+ 71
+3
+ 72
+8
+ 73
+4
+ 74
+0
+ 40
+0.0
+ 40
+0.0
+ 40
+0.0
+ 40
+0.0
+ 40
+1.0
+ 40
+1.0
+ 40
+1.0
+ 40
+1.0
+ 10
+2400.0
+ 20
+200.0
+ 30
+0.0
+ 10
+2600.0
+ 20
+650.0
+ 30
+0.0
+ 10
+2950.0
+ 20
+150.0
+ 30
+0.0
+ 10
+3150.0
+ 20
+600.0
+ 30
+0.0
+  0
+HATCH
+  5
+108
+  8
+S-HATCH
+ 10
+0.0
+ 20
+0.0
+ 30
+0.0
+210
+0.0
+220
+0.0
+230
+1.0
+  2
+SOLID
+ 70
+1
+ 71
+0
+ 91
+1
+ 92
+2
+ 72
+0
+ 73
+1
+ 93
+4
+ 10
+820.0
+ 20
+820.0
+ 10
+1180.0
+ 20
+820.0
+ 10
+1180.0
+ 20
+1180.0
+ 10
+820.0
+ 20
+1180.0
+ 97
+0
+ 75
+0
+ 76
+1
+ 98
+1
+ 10
+0.0
+ 20
+0.0
+  0
+TEXT
+  5
+109
+  8
+S-TEXT
+ 10
+60.0
+ 20
+2150.0
+ 30
+0.0
+ 40
+120.0
+  1
+RCC FOOTING F1 (2000 x 2000 mm)
+  0
+MTEXT
+  5
+110
+  8
+S-TEXT
+ 10
+2400.0
+ 20
+1950.0
+ 30
+0.0
+ 40
+75.0
+ 41
+950.0
+ 71
+1
+ 72
+5
+  1
+COL C1: 400x400 mm\PGRADE: M25 / Fe500\PCOVER: 50 mm
+  0
+INSERT
+  5
+111
+  8
+S-REBAR
+  2
+REBAR_MARK
+ 10
+1120.0
+ 20
+880.0
+ 30
+0.0
+ 41
+1.0
+ 42
+1.0
+ 43
+1.0
+ 50
+0.0
+  0
+INSERT
+  5
+112
+  8
+S-REBAR
+  2
+REBAR_MARK
+ 10
+1120.0
+ 20
+1120.0
+ 30
+0.0
+ 41
+1.0
+ 42
+1.0
+ 43
+1.0
+ 50
+0.0
+  0
+INSERT
+  5
+113
+  8
+S-REBAR
+  2
+REBAR_MARK
+ 10
+880.0
+ 20
+1120.0
+ 30
+0.0
+ 41
+1.0
+ 42
+1.0
+ 43
+1.0
+ 50
+0.0
+  0
+DIMENSION
+  5
+114
+  8
+S-DIM
+ 10
+1000.0
+ 20
+-300.0
+ 30
+0.0
+ 11
+1000.0
+ 20
+-300.0
+ 30
+0.0
+ 70
+0
+ 13
+0.0
+ 23
+0.0
+ 33
+0.0
+ 14
+2000.0
+ 24
+0.0
+ 34
+0.0
+  1
+2000
+  0
+CUSTOM_STRUCT_PROXY
+  5
+199
+  8
+S-COLUMN
+ 10
+500.0
+ 20
+500.0
+ 30
+0.0
+ 40
+99.0
+  0
+ENDSEC
+  0
+EOF
+`

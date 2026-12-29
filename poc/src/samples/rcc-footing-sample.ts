@@ -1,0 +1,385 @@
+// Minimal valid AC1015 (AutoCAD R2000) DXF sample representing an RCC isolated footing (F1: 2000x2000 mm, column C1: 400x400 mm)
+// Generated offline with zero external dependencies.
+export const SAMPLE_RCC_FOOTING_DXF_NAME = 'sample-rcc-footing-F1.dxf'
+
+export const SAMPLE_RCC_FOOTING_DXF = `  0
+SECTION
+  2
+HEADER
+  9
+$ACADVER
+  1
+AC1015
+  9
+$INSUNITS
+ 70
+4
+  9
+$EXTMIN
+ 10
+-1000.0
+ 20
+-1000.0
+ 30
+0.0
+  9
+$EXTMAX
+ 10
+3000.0
+ 20
+3000.0
+ 30
+0.0
+  0
+ENDSEC
+  0
+SECTION
+  2
+TABLES
+  0
+TABLE
+  2
+LAYER
+ 70
+5
+  0
+LAYER
+  2
+0
+ 70
+0
+ 62
+7
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+S-GRID
+ 70
+0
+ 62
+8
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+S-CONCRETE
+ 70
+0
+ 62
+3
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+S-COLUMN
+ 70
+0
+ 62
+1
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+S-REBAR
+ 70
+0
+ 62
+5
+  6
+CONTINUOUS
+  0
+LAYER
+  2
+S-TEXT
+ 70
+0
+ 62
+2
+  6
+CONTINUOUS
+  0
+ENDTAB
+  0
+ENDSEC
+  0
+SECTION
+  2
+ENTITIES
+  0
+LINE
+  5
+100
+  8
+S-CONCRETE
+ 10
+0.0
+ 20
+0.0
+ 30
+0.0
+ 11
+2000.0
+ 21
+0.0
+ 31
+0.0
+  0
+LINE
+  5
+101
+  8
+S-CONCRETE
+ 10
+2000.0
+ 20
+0.0
+ 30
+0.0
+ 11
+2000.0
+ 21
+2000.0
+ 31
+0.0
+  0
+LINE
+  5
+102
+  8
+S-CONCRETE
+ 10
+2000.0
+ 20
+2000.0
+ 30
+0.0
+ 11
+0.0
+ 21
+2000.0
+ 31
+0.0
+  0
+LINE
+  5
+103
+  8
+S-CONCRETE
+ 10
+0.0
+ 20
+2000.0
+ 30
+0.0
+ 11
+0.0
+ 21
+0.0
+ 31
+0.0
+  0
+LINE
+  5
+110
+  8
+S-COLUMN
+ 10
+800.0
+ 20
+800.0
+ 30
+0.0
+ 11
+1200.0
+ 21
+800.0
+ 31
+0.0
+  0
+LINE
+  5
+111
+  8
+S-COLUMN
+ 10
+1200.0
+ 20
+800.0
+ 30
+0.0
+ 11
+1200.0
+ 21
+1200.0
+ 31
+0.0
+  0
+LINE
+  5
+112
+  8
+S-COLUMN
+ 10
+1200.0
+ 20
+1200.0
+ 30
+0.0
+ 11
+800.0
+ 21
+1200.0
+ 31
+0.0
+  0
+LINE
+  5
+113
+  8
+S-COLUMN
+ 10
+800.0
+ 20
+1200.0
+ 30
+0.0
+ 11
+800.0
+ 21
+800.0
+ 31
+0.0
+  0
+LINE
+  5
+120
+  8
+S-GRID
+ 10
+-500.0
+ 20
+1000.0
+ 30
+0.0
+ 11
+2500.0
+ 21
+1000.0
+ 31
+0.0
+  0
+LINE
+  5
+121
+  8
+S-GRID
+ 10
+1000.0
+ 20
+-500.0
+ 30
+0.0
+ 11
+1000.0
+ 21
+2500.0
+ 31
+0.0
+  0
+CIRCLE
+  5
+130
+  8
+S-REBAR
+ 10
+880.0
+ 20
+880.0
+ 30
+0.0
+ 40
+12.0
+  0
+CIRCLE
+  5
+131
+  8
+S-REBAR
+ 10
+1120.0
+ 20
+880.0
+ 30
+0.0
+ 40
+12.0
+  0
+CIRCLE
+  5
+132
+  8
+S-REBAR
+ 10
+1120.0
+ 20
+1120.0
+ 30
+0.0
+ 40
+12.0
+  0
+CIRCLE
+  5
+133
+  8
+S-REBAR
+ 10
+880.0
+ 20
+1120.0
+ 30
+0.0
+ 40
+12.0
+  0
+TEXT
+  5
+140
+  8
+S-TEXT
+ 10
+120.0
+ 20
+2120.0
+ 30
+0.0
+ 40
+120.0
+  1
+RCC FOOTING F1 (2000 x 2000 mm)
+  0
+TEXT
+  5
+141
+  8
+S-TEXT
+ 10
+120.0
+ 20
+-260.0
+ 30
+0.0
+ 40
+90.0
+  1
+COL C1: 400 x 400 | 4-Y24 BARS | UNITS: MM
+  0
+ENDSEC
+  0
+EOF
+`
