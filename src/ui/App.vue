@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { createCadEngineAdapter } from '../modules/cad-engine'
+import {
+  attachDraggableToolbarController,
+  type FloatingToolbarDock,
+  type FloatingToolbarState
+} from '../modules/cad-engine/toolbar-dock'
+import { suggestCommands, type CommandCatalogEntry } from '../modules/command-catalog'
 import { DocumentManagementService } from '../modules/document-management'
 import { DrawingRecoveryService, type PersistedSessionTab } from '../modules/drawing-recovery'
 import {
@@ -18,10 +24,15 @@ import { ExportService } from '../modules/export'
 import { pickLocalCadFilesViaFsApi, readFileObject, supportsFileSystemAccessApi } from '../modules/file-management'
 import { FontManagementService } from '../modules/font-management'
 import {
+  COMMON_HATCH_PATTERNS,
+  LINE_WEIGHT_OPTIONS,
+  STANDARD_LINETYPE_NAMES,
+  STANDARD_TEXT_STYLE_NAMES,
   applyOrthoConstraint,
   arcFromThreePoints,
   distance2D,
   formatCoord,
+  formatLineWeightLabel,
   normalizeBox2D,
   parseCoordinateInput
 } from '../modules/geometry-operations'
@@ -33,6 +44,7 @@ import { RenderingStateService } from '../modules/rendering'
 import { SelectionService } from '../modules/selection'
 import { ENGINEERING_SAMPLE_DXF, ENGINEERING_SAMPLE_NAME } from '../samples/engineering-sample-dxf'
 import type {
+  BlockSummaryInfo,
   CadEngineAdapter,
   CadWarning,
   DocumentTabItem,
@@ -41,6 +53,7 @@ import type {
   EntityEditableFields,
   EntityPropertyPatch,
   LayerInfo,
+  LayerPropertyPatch,
   LayoutTabInfo,
   LoadProgressEvent,
   OsnapModeKey,
@@ -69,6 +82,7 @@ const recoverySvc = new DrawingRecoveryService()
 const exportSvc = new ExportService()
 
 let engine: CadEngineAdapter | null = null
+let toolbarDockCtl: ReturnType<typeof attachDraggableToolbarController> | null = null
 let disposeOffline: (() => void) | null = null
 let persistTimer: number | null = null
 let isRestoringSession = false
@@ -93,6 +107,25 @@ async function persistSessionNow() {
   await recoverySvc.saveSession(payload, activeFileName)
 }
 
+function flushActiveEditsSnapshot() {
+  if (isRestoringSession || !engine || !activeInfo.value) return
+  try {
+    const info = activeInfo.value
+    const exported = engine.exportActiveDxf()
+    const buf = new TextEncoder().encode(exported.content).buffer
+    // Save latest working state under a clean .dxf name (never disguise DXF bytes as .dwg).
+    const recoveryName = info.fileName.replace(/\.dwg$/i, '-recovered.dxf')
+    void recoverySvc.saveSnapshot(info.fileName, 'dxf', buf).then(() => {
+      if (recoveryName !== info.fileName) {
+        void recoverySvc.saveSnapshot(recoveryName, 'dxf', buf)
+      }
+      void persistSessionNow()
+    })
+  } catch {
+    void persistSessionNow()
+  }
+}
+
 function schedulePersistActiveEdits() {
   if (isRestoringSession || !engine || !activeInfo.value) return
   if (persistTimer !== null) {
@@ -100,23 +133,18 @@ function schedulePersistActiveEdits() {
   }
   persistTimer = window.setTimeout(() => {
     persistTimer = null
-    if (!engine || !activeInfo.value) return
-    try {
-      const info = activeInfo.value
-      const exported = engine.exportActiveDxf()
-      const buf = new TextEncoder().encode(exported.content).buffer
-      // Save latest working state under a clean .dxf name (never disguise DXF bytes as .dwg).
-      const recoveryName = info.fileName.replace(/\.dwg$/i, '-recovered.dxf')
-      void recoverySvc.saveSnapshot(info.fileName, 'dxf', buf).then(() => {
-        if (recoveryName !== info.fileName) {
-          void recoverySvc.saveSnapshot(recoveryName, 'dxf', buf)
-        }
-        void persistSessionNow()
-      })
-    } catch {
-      void persistSessionNow()
-    }
-  }, 800)
+    flushActiveEditsSnapshot()
+  }, 400)
+}
+
+function onVisibilityOrPageHide() {
+  if (persistTimer !== null) {
+    window.clearTimeout(persistTimer)
+    persistTimer = null
+    flushActiveEditsSnapshot()
+  } else if (activeInfo.value) {
+    void persistSessionNow()
+  }
 }
 
 async function restorePreviousSession() {
@@ -125,6 +153,7 @@ async function restorePreviousSession() {
   if (!session || session.tabs.length === 0) return
 
   isRestoringSession = true
+  loading.value = true
   try {
     let restoredCount = 0
     let activeTabId: string | null = null
@@ -132,7 +161,7 @@ async function restorePreviousSession() {
 
     for (const tab of session.tabs) {
       const snap = await recoverySvc.getSnapshot(tab.fileName)
-      if (!snap) continue
+      if (!snap || snap.buffer.byteLength === 0) continue
       try {
         // Never feed DXF snapshot bytes through the DWG reader.
         const openName =
@@ -145,8 +174,8 @@ async function restorePreviousSession() {
           activeTabId = info.documentId
           activeLayoutToRestore = tab.activeLayout || 'Model'
         }
-      } catch {
-        // skip corrupted/unreadable cached snapshot
+      } catch (err) {
+        console.warn(`[CAD Lite] Could not restore "${tab.fileName}":`, err)
       }
     }
 
@@ -162,6 +191,8 @@ async function restorePreviousSession() {
       cmdOutput.value = `Restored ${restoredCount} open drawing(s) from your previous session.`
     }
   } finally {
+    loading.value = false
+    progress.value = null
     isRestoringSession = false
   }
 }
@@ -177,6 +208,7 @@ const loading = ref(false)
 const progress = ref<LoadProgressEvent | null>(null)
 const isDraggingFile = ref(false)
 const showLeftPanel = ref(true)
+const leftTab = ref<'layers' | 'blocks'>('layers')
 const showRightPanel = ref(true)
 const rightTab = ref<'properties' | 'info'>('properties')
 const activeMenu = ref<string | null>(null)
@@ -185,8 +217,22 @@ const showAboutModal = ref(false)
 const tabs = ref<DocumentTabItem[]>([])
 const activeInfo = ref<DrawingInfo | null>(null)
 const layouts = ref<LayoutTabInfo[]>([])
+const blocks = ref<BlockSummaryInfo[]>([])
+const editingBlockName = ref<string | null>(null)
 const layers = ref<LayerInfo[]>([])
+const availableLineTypes = ref<string[]>([...STANDARD_LINETYPE_NAMES])
+const availableTextStyles = ref<string[]>([...STANDARD_TEXT_STYLE_NAMES])
 const layerFilter = ref('')
+const expandedLayerName = ref<string | null>(null)
+const showAllLayersBar = ref(false)
+const allLayersColor = ref<string>('keep')
+const allLayersLineType = ref<string>('keep')
+const allLayersLineWeight = ref<string>('keep')
+const filletRadius = ref<number>(0)
+const hatchPattern = ref<string>('ANSI31')
+const hatchScale = ref<number>(10)
+const hatchColorSelect = ref<string>('bylayer')
+const hatchBoundaryMode = ref<'entity' | 'points'>('entity')
 const selection = ref<SelectedEntityInfo[]>([])
 const warnings = ref<CadWarning[]>([])
 const recentFiles = ref<RecentFileEntry[]>([])
@@ -213,6 +259,8 @@ const showOsnapMenu = ref(false)
 const activeSnap = ref<OsnapPointResult | null>(null)
 const measureAnchorScreen = ref<Point2D | null>(null)
 const orthoEnabled = ref(false)
+const shiftKeyDown = ref(false)
+const effectiveOrtho = computed(() => orthoEnabled.value || shiftKeyDown.value)
 const cursorWorld = ref<Point2D>({ x: 0, y: 0 })
 const cursorScreen = ref<Point2D>({ x: -100, y: -100 })
 const isPointerInCanvas = ref(false)
@@ -225,6 +273,12 @@ const midPanLastScreen = ref<Point2D | null>(null)
 
 // Live preview style (dotted by default) & Hold-Drag Move/Copy state
 const previewStyle = ref<PreviewLineStyle>('dotted')
+const floatingToolbarState = ref<FloatingToolbarState>({
+  dock: 'right',
+  x: 100,
+  y: 60,
+  visible: true
+})
 const dragCopyMode = ref(false)
 const dragState = ref<{
   ids: string[]
@@ -232,11 +286,12 @@ const dragState = ref<{
   ghostShapes: PreviewShape[]
 } | null>(null)
 const cmdGhostShapes = ref<PreviewShape[]>([])
+const viewTick = ref(0)
 
 const previewDashAttr = computed(() => {
   switch (previewStyle.value) {
     case 'dotted':
-      return '2 6'
+      return '3 4'
     case 'dashed':
       return '8 5'
     default:
@@ -270,11 +325,65 @@ function setPreviewStyle(style: PreviewLineStyle) {
   cmdOutput.value = `Creation preview style: ${previewStyleLabel.value}.`
 }
 
-// Command line
+// Command line & AutoCAD-style autocomplete suggestions
 const cmdInput = ref('')
 const cmdOutput = ref(
-  'CAD Lite Stage 2 ready. Type LINE, CIRCLE, MOVE, OFFSET, TRIM, EXTEND, UNDO, or HELP.'
+  'CAD Lite ready. Start typing any command or shortcut (L, PL, C, REC, XL, M, CO, RO, TR, EX, PU, BE)…'
 )
+const cmdSuggestIdx = ref(0)
+const showCmdSuggestions = ref(false)
+
+const cmdSuggestions = computed<CommandCatalogEntry[]>(() => {
+  // Show suggestions only when not waiting for free-form TEXT/MTEXT content.
+  if (
+    activeCmd.value &&
+    (activeCmd.value.id === 'TEXT' ||
+      activeCmd.value.id === 'MTEXT' ||
+      activeCmd.value.id === 'MLEADER') &&
+    activeCmd.value.step === 1
+  ) {
+    return []
+  }
+  return suggestCommands(cmdInput.value, 8)
+})
+
+watch(cmdInput, (val) => {
+  cmdSuggestIdx.value = 0
+  showCmdSuggestions.value = val.trim().length > 0 && !/^[@+-]?\d/.test(val.trim())
+})
+
+function pickCmdSuggestion(entry: CommandCatalogEntry) {
+  cmdInput.value = entry.command
+  showCmdSuggestions.value = false
+  onSubmitCommand()
+}
+
+function onCmdKeyDown(e: KeyboardEvent) {
+  const list = cmdSuggestions.value
+  if (showCmdSuggestions.value && list.length > 0) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      cmdSuggestIdx.value = (cmdSuggestIdx.value + 1) % list.length
+      return
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      cmdSuggestIdx.value = (cmdSuggestIdx.value - 1 + list.length) % list.length
+      return
+    }
+    if (e.key === 'Tab') {
+      e.preventDefault()
+      cmdInput.value = list[cmdSuggestIdx.value]?.command ?? list[0].command
+      return
+    }
+    if (e.key === 'Enter' && !activeCmd.value) {
+      e.preventDefault()
+      const chosen = list[cmdSuggestIdx.value] ?? list[0]
+      pickCmdSuggestion(chosen)
+      return
+    }
+  }
+}
 
 // Offline status
 const offlineStatus = ref<OfflineStatus>({
@@ -312,6 +421,7 @@ const zoomBoxStyle = computed(() => {
 })
 
 const previewSvgShapes = computed(() => {
+  void viewTick.value
   if (!engine || previewStyle.value === 'off') return []
 
   const worldShapes: PreviewShape[] = []
@@ -320,7 +430,7 @@ const previewSvgShapes = computed(() => {
   // 1) Hold-Drag Move / Copy live ghost shapes
   if (dragState.value) {
     const base = dragState.value.baseWorld
-    const hover = orthoEnabled.value ? applyOrthoConstraint(base, rawHover) : rawHover
+    const hover = effectiveOrtho.value ? applyOrthoConstraint(base, rawHover) : rawHover
     const dx = hover.x - base.x
     const dy = hover.y - base.y
     worldShapes.push({ kind: 'line', points: [base, hover], color: dragCopyMode.value ? '#38bdf8' : '#22c55e' })
@@ -333,7 +443,7 @@ const previewSvgShapes = computed(() => {
   } else if (activeCmd.value) {
     // 2) Draw/Modify command rubber-band + live transformed entity ghosts
     const base = activeCmd.value.points[activeCmd.value.points.length - 1] ?? null
-    const hover = orthoEnabled.value && base ? applyOrthoConstraint(base, rawHover) : rawHover
+    const hover = effectiveOrtho.value && base ? applyOrthoConstraint(base, rawHover) : rawHover
     worldShapes.push(...buildCommandPreview(activeCmd.value, hover))
 
     if (activeCmd.value.points.length === 1 && cmdGhostShapes.value.length > 0) {
@@ -355,6 +465,21 @@ const previewSvgShapes = computed(() => {
           worldShapes.push({ ...mirrorPreviewShape(s, p0, hover), color: '#f59e0b' })
         }
       }
+    } else if (activeCmd.value.id === 'STRETCH' && activeCmd.value.points.length === 3 && cmdGhostShapes.value.length > 0) {
+      const box = normalizeBox2D(activeCmd.value.points[0], activeCmd.value.points[1])
+      const base = activeCmd.value.points[2]
+      const dx = hover.x - base.x
+      const dy = hover.y - base.y
+      const inBox = (pt: Point2D) =>
+        pt.x >= box.minX - 1e-6 && pt.x <= box.maxX + 1e-6 && pt.y >= box.minY - 1e-6 && pt.y <= box.maxY + 1e-6
+      for (const s of cmdGhostShapes.value) {
+        worldShapes.push({
+          ...s,
+          points: s.points?.map((pt) => (inBox(pt) ? { x: pt.x + dx, y: pt.y + dy } : pt)),
+          center: s.center && inBox(s.center) ? { x: s.center.x + dx, y: s.center.y + dy } : s.center,
+          color: '#22c55e'
+        })
+      }
     }
   }
 
@@ -373,14 +498,23 @@ const previewSvgShapes = computed(() => {
     w?: number
     h?: number
     color: string
+    dashed?: boolean
   }> = []
 
+  const contrastColor = (raw: string) => {
+    if (bgTheme.value !== 'white') return raw
+    if (raw === '#38bdf8') return '#0284c7'
+    if (raw === '#facc15') return '#b45309'
+    return raw
+  }
+
   for (const s of worldShapes) {
-    const color = s.color ?? '#38bdf8'
+    const color = contrastColor(s.color ?? '#38bdf8')
+    const dashed = s.dashed !== false
     if (s.kind === 'line' && s.points && s.points.length === 2) {
       const a = engine.worldToScreen(s.points[0])
       const b = engine.worldToScreen(s.points[1])
-      if (a && b) out.push({ kind: 'line', x1: a.x, y1: a.y, x2: b.x, y2: b.y, color })
+      if (a && b) out.push({ kind: 'line', x1: a.x, y1: a.y, x2: b.x, y2: b.y, color, dashed })
     } else if (s.kind === 'polyline' && s.points && s.points.length >= 2) {
       const ptsWorld = s.closed ? [...s.points, s.points[0]] : s.points
       const screenPts = ptsWorld
@@ -390,14 +524,22 @@ const previewSvgShapes = computed(() => {
         out.push({
           kind: 'polyline',
           pts: screenPts.map((p) => `${p.x},${p.y}`).join(' '),
-          color
+          color,
+          dashed
         })
       }
     } else if (s.kind === 'circle' && s.center && s.radius) {
       const c = engine.worldToScreen(s.center)
       const edge = engine.worldToScreen({ x: s.center.x + s.radius, y: s.center.y })
       if (c && edge) {
-        out.push({ kind: 'circle', cx: c.x, cy: c.y, r: Math.hypot(edge.x - c.x, edge.y - c.y), color })
+        out.push({
+          kind: 'circle',
+          cx: c.x,
+          cy: c.y,
+          r: Math.hypot(edge.x - c.x, edge.y - c.y),
+          color,
+          dashed
+        })
       }
     } else if (
       s.kind === 'arc' &&
@@ -406,7 +548,7 @@ const previewSvgShapes = computed(() => {
       s.startAngleRad !== undefined &&
       s.endAngleRad !== undefined
     ) {
-      const segs = 24
+      const segs = 28
       let span = s.endAngleRad - s.startAngleRad
       if (span <= 0) span += Math.PI * 2
       const screenPts: Point2D[] = []
@@ -422,7 +564,8 @@ const previewSvgShapes = computed(() => {
         out.push({
           kind: 'polyline',
           pts: screenPts.map((p) => `${p.x},${p.y}`).join(' '),
-          color
+          color,
+          dashed
         })
       }
     } else if (s.kind === 'rect' && s.points && s.points.length === 2) {
@@ -435,7 +578,8 @@ const previewSvgShapes = computed(() => {
           y: Math.min(a.y, b.y),
           w: Math.abs(b.x - a.x),
           h: Math.abs(b.y - a.y),
-          color
+          color,
+          dashed
         })
       }
     }
@@ -455,6 +599,10 @@ const drawTools: Array<{ id: EditorCommandId; label: string }> = [
   { id: 'CIRCLE', label: 'Circle' },
   { id: 'ARC', label: 'Arc' },
   { id: 'RECTANGLE', label: 'Rect' },
+  { id: 'XLINE_H', label: 'XLine H' },
+  { id: 'XLINE_V', label: 'XLine V' },
+  { id: 'ARROW', label: 'Arrow' },
+  { id: 'HATCH', label: 'Hatch' },
   { id: 'TEXT', label: 'Text' },
   { id: 'MTEXT', label: 'MText' }
 ]
@@ -468,7 +616,34 @@ const modifyTools: Array<{ id: EditorCommandId; label: string }> = [
   { id: 'OFFSET', label: 'Offset' },
   { id: 'TRIM', label: 'Trim' },
   { id: 'EXTEND', label: 'Extend' },
+  { id: 'FILLET', label: 'Fillet' },
+  { id: 'STRETCH', label: 'Stretch' },
+  { id: 'MATCHPROP', label: 'Match Prop' },
   { id: 'DELETE', label: 'Delete' }
+]
+
+const dimensionTools: Array<{ id: EditorCommandId; label: string; title: string }> = [
+  { id: 'MLEADER', label: 'Leader', title: 'MultiLeader Callout Annotation (MLD / LE)' },
+  { id: 'DIMLINEAR', label: 'Lin', title: 'Linear Dimension (DLI)' },
+  { id: 'DIMALIGNED', label: 'Ali', title: 'Aligned Dimension (DAL)' },
+  { id: 'DIMANGULAR', label: 'Ang', title: 'Angular Dimension (DAN)' },
+  { id: 'DIMRADIUS', label: 'Rad', title: 'Radius Dimension (DRA)' },
+  { id: 'DIMDIAMETER', label: 'Dia', title: 'Diameter Dimension (DDI)' }
+]
+
+const layerColorPresets = [
+  { label: 'Red (1)', value: 1 },
+  { label: 'Yellow (2)', value: 2 },
+  { label: 'Green (3)', value: 3 },
+  { label: 'Cyan (4)', value: 4 },
+  { label: 'Blue (5)', value: 5 },
+  { label: 'Magenta (6)', value: 6 },
+  { label: 'White (7)', value: 7 },
+  { label: 'Grey (8)', value: 8 },
+  { label: 'Light Grey (9)', value: 9 },
+  { label: 'Orange (30)', value: 30 },
+  { label: 'Amber (40)', value: 40 },
+  { label: 'Sky Blue (140)', value: 140 }
 ]
 
 const colorPresets = [
@@ -502,11 +677,21 @@ function showToast(text: string, severity: 'info' | 'warning' | 'error' = 'info'
   toast.value = { text, severity }
 }
 
+const selectedBlockName = computed(() => {
+  if (selection.value.length !== 1) return null
+  const sel = selection.value[0]
+  if (sel.type !== 'INSERT') return null
+  const prop = sel.properties.find((p) => p.label === 'Block Name')
+  return prop && prop.value && prop.value !== '—' ? prop.value : null
+})
+
 function syncEngineSnapshots() {
   if (!engine) return
   const nextLayers = engine.getLayers()
   layerSvc.setLayers(nextLayers)
   layers.value = nextLayers
+  availableLineTypes.value = engine.getAvailableLineTypes()
+  availableTextStyles.value = engine.getAvailableTextStyles()
 
   const nextSelection = engine.getSelection()
   selectionSvc.setSelection(nextSelection)
@@ -520,9 +705,61 @@ function syncEngineSnapshots() {
   docSvc.setActiveInfo(info)
   activeInfo.value = info
   layouts.value = engine.getLayouts()
+  blocks.value = engine.getBlocks()
+  editingBlockName.value = engine.getEditingBlockName()
   bgTheme.value = engine.getBackgroundTheme()
 
   historyState.value = engine.getHistoryState()
+}
+
+function handlePurgeUnused() {
+  closeMenu()
+  if (!engine || !activeInfo.value) {
+    showToast('Open a drawing first.', 'warning')
+    return
+  }
+  const ok = window.confirm(
+    'Purge all unused layers and unused block definitions from this drawing?'
+  )
+  if (!ok) return
+  const res = engine.purgeUnused()
+  syncEngineSnapshots()
+  if (res.totalPurged === 0) {
+    cmdOutput.value = 'PURGE: No unused layers or blocks found.'
+    showToast('Drawing is already clean — nothing to purge.', 'info')
+  } else {
+    const msg = `PURGE complete: removed ${res.purgedBlocks.length} block(s) and ${res.purgedLayers.length} layer(s).`
+    cmdOutput.value = msg
+    showToast(msg, 'info')
+  }
+}
+
+function handleOpenBlockEditor(blockName: string) {
+  closeMenu()
+  if (!engine || !activeInfo.value) return
+  cancelActiveCommand()
+  const ok = engine.openBlockEditor(blockName)
+  if (ok) {
+    syncEngineSnapshots()
+    cmdOutput.value = `Block Editor opened for "${blockName}". Edit geometry and click Close Block Editor to update all references.`
+    showToast(`Editing block "${blockName}"`, 'info')
+  } else {
+    cmdOutput.value = `Block "${blockName}" not found or cannot be edited.`
+    showToast(`Could not open block "${blockName}".`, 'warning')
+  }
+}
+
+function handleCloseBlockEditor() {
+  closeMenu()
+  if (!engine) return
+  cancelActiveCommand()
+  const prev = editingBlockName.value
+  const ok = engine.closeBlockEditor()
+  if (ok) {
+    syncEngineSnapshots()
+    cmdOutput.value = `Closed Block Editor for "${prev ?? ''}" and refreshed all block references.`
+    showToast('Block Editor closed — references updated.', 'info')
+  }
 }
 
 function handleToggleBackground() {
@@ -564,8 +801,11 @@ onMounted(async () => {
   recentFiles.value = await recoverySvc.listRecentFiles()
 
   window.addEventListener('keydown', onGlobalKeyDown)
+  window.addEventListener('keyup', onGlobalKeyUp)
+  window.addEventListener('blur', onWindowBlur)
   window.addEventListener('click', onGlobalClick)
   window.addEventListener('beforeunload', onBeforeUnload)
+  window.addEventListener('pagehide', onVisibilityOrPageHide)
 
   if (!canvasHostRef.value) return
   try {
@@ -599,6 +839,12 @@ onMounted(async () => {
       }
     })
     engine.setOsnapSettings(osnapSettings.value)
+    if (canvasHostRef.value) {
+      toolbarDockCtl = attachDraggableToolbarController(canvasHostRef.value, (st) => {
+        floatingToolbarState.value = st
+      })
+      floatingToolbarState.value = toolbarDockCtl.getState()
+    }
     ready.value = true
     await restorePreviousSession()
   } catch (err) {
@@ -613,9 +859,14 @@ onBeforeUnmount(() => {
     persistTimer = null
   }
   window.removeEventListener('keydown', onGlobalKeyDown)
+  window.removeEventListener('keyup', onGlobalKeyUp)
+  window.removeEventListener('blur', onWindowBlur)
   window.removeEventListener('click', onGlobalClick)
   window.removeEventListener('beforeunload', onBeforeUnload)
+  window.removeEventListener('pagehide', onVisibilityOrPageHide)
   disposeOffline?.()
+  toolbarDockCtl?.dispose()
+  toolbarDockCtl = null
   engine?.dispose()
   engine = null
 })
@@ -637,7 +888,35 @@ function isTypingInInput(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
 }
 
+function notifyViewportResize() {
+  window.requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
+  window.setTimeout(() => window.dispatchEvent(new Event('resize')), 60)
+}
+
+function toggleLeftPanel() {
+  showLeftPanel.value = !showLeftPanel.value
+  notifyViewportResize()
+}
+
+function toggleRightPanel() {
+  showRightPanel.value = !showRightPanel.value
+  notifyViewportResize()
+}
+
+function onGlobalKeyUp(e: KeyboardEvent) {
+  if (e.key === 'Shift') {
+    shiftKeyDown.value = false
+  }
+}
+
+function onWindowBlur() {
+  shiftKeyDown.value = false
+}
+
 function onGlobalKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Shift') {
+    shiftKeyDown.value = true
+  }
   if (e.key === 'F3') {
     e.preventDefault()
     toggleOsnap()
@@ -680,8 +959,43 @@ function onGlobalKeyDown(e: KeyboardEvent) {
     startCommand('DELETE')
     return
   }
+  if ((e.ctrlKey || e.metaKey) && e.key === '1') {
+    e.preventDefault()
+    toggleRightPanel()
+    return
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === '2') {
+    e.preventDefault()
+    toggleLeftPanel()
+    return
+  }
   if (e.key === 'Escape') {
+    const hadSelection = selection.value.length > 0
+    showCmdSuggestions.value = false
     cancelActiveCommand()
+    if (engine) {
+      engine.clearSelection()
+    }
+    selection.value = []
+    propDraft.value = null
+    if (hadSelection) {
+      cmdOutput.value = 'Selection cleared.'
+    }
+    return
+  }
+
+  // AutoCAD-style dynamic command input: start typing letters anywhere on the canvas!
+  if (
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !showAboutModal.value &&
+    !isTypingInInput(e.target) &&
+    /^[a-zA-Z?]$/.test(e.key)
+  ) {
+    e.preventDefault()
+    cmdInput.value += e.key
+    cmdInputRef.value?.focus()
   }
 }
 
@@ -734,6 +1048,14 @@ async function handleNewDrawing() {
   try {
     const info = await engine.newBlankDrawing(`drawing-${tabs.value.length + 1}.dxf`)
     syncEngineSnapshots()
+    try {
+      const exported = engine.exportActiveDxf()
+      const buf = new TextEncoder().encode(exported.content).buffer
+      await recoverySvc.saveSnapshot(info.fileName, 'dxf', buf)
+    } catch {
+      // non-fatal
+    }
+    await persistSessionNow()
     cmdOutput.value = `Created blank drawing "${info.fileName}" (mm). Ready to draw!`
     showToast(`Created ${info.fileName}`, 'info')
   } catch (err) {
@@ -824,6 +1146,9 @@ async function openBuffer(
   if (!engine) return
   loading.value = true
   toast.value = null
+  // Clone BEFORE openFile(): MLightCAD's AcDbWorkerManager transfers the ArrayBuffer
+  // to the Web Worker (postMessage(msg, [input])), detaching the original buffer.
+  const snapshotCopy = buffer.slice(0)
   try {
     const info = await engine.openFile(fileName, buffer)
     syncEngineSnapshots()
@@ -831,10 +1156,15 @@ async function openBuffer(
     cmdOutput.value = `Opened ${info.fileName} (${info.entityCount} entities, ${info.layerCount} layers, ${info.loadTimeMs} ms).`
 
     recentFiles.value = await recoverySvc.recordRecentFile(fileName, format, sizeBytes)
-    await recoverySvc.saveSnapshot(fileName, format, buffer)
+    const savedSnap = await recoverySvc.saveSnapshot(fileName, format, snapshotCopy)
     await persistSessionNow()
 
-    if (info.unsupportedEntities.length > 0) {
+    if (!savedSnap) {
+      showToast(
+        `Loaded ${fileName}, but it could not be cached locally for page-refresh restore (check browser storage or >50 MB limit).`,
+        'warning'
+      )
+    } else if (info.unsupportedEntities.length > 0) {
       const list = info.unsupportedEntities.map((u) => `${u.type} (${u.count})`).join(', ')
       showToast(`Unsupported/proxy entities detected: ${list}. See Drawing Info tab.`, 'warning')
     } else {
@@ -881,6 +1211,45 @@ function handleToggleLayer(layer: LayerInfo) {
     layerSvc.setLocalVisibility(layer.name, nextVisible)
     layers.value = layerSvc.getLayers()
     cmdOutput.value = `Layer "${layer.name}" turned ${nextVisible ? 'ON' : 'OFF'}.`
+  }
+}
+
+function handleUpdateLayerStyle(layerName: string, patch: LayerPropertyPatch) {
+  if (!engine) return
+  const ok = engine.updateLayerProperties(layerName, patch)
+  if (ok) {
+    syncEngineSnapshots()
+    schedulePersistActiveEdits()
+    const parts: string[] = []
+    if (patch.colorIndex !== undefined) parts.push(`Color ${patch.colorIndex}`)
+    if (patch.lineType !== undefined) parts.push(patch.lineType)
+    if (patch.lineWeight !== undefined) parts.push(formatLineWeightLabel(patch.lineWeight))
+    cmdOutput.value = `Layer "${layerName}" updated (${parts.join(', ')}).`
+  }
+}
+
+function handleApplyAllLayersStyle() {
+  if (!engine) return
+  const patch: LayerPropertyPatch = {}
+  if (allLayersColor.value !== 'keep') {
+    patch.colorIndex = Number(allLayersColor.value)
+  }
+  if (allLayersLineType.value !== 'keep') {
+    patch.lineType = allLayersLineType.value
+  }
+  if (allLayersLineWeight.value !== 'keep') {
+    patch.lineWeight = Number(allLayersLineWeight.value)
+  }
+  if (patch.colorIndex === undefined && patch.lineType === undefined && patch.lineWeight === undefined) {
+    showToast('Choose a Color, Line Type, or Line Weight to apply to all layers.', 'warning')
+    return
+  }
+  const count = engine.updateAllLayersProperties(patch)
+  if (count > 0) {
+    syncEngineSnapshots()
+    schedulePersistActiveEdits()
+    cmdOutput.value = `Updated style on ${count} layer(s).`
+    showToast(`Applied layer style to ${count} layer(s).`, 'info')
   }
 }
 
@@ -931,8 +1300,25 @@ function handleApplyProperties() {
   } else if (d.type === 'TEXT' || d.type === 'MTEXT') {
     patch.textContent = d.textContent ?? ''
     patch.textHeight = Number(d.textHeight)
+    patch.textStyle = d.textStyle
     patch.posX = Number(d.posX)
     patch.posY = Number(d.posY)
+  } else if (d.type === 'MULTILEADER' || d.type === 'MLEADER') {
+    patch.arrowSize = Number(d.arrowSize)
+    if (!d.isArrowOnly) {
+      patch.textContent = d.textContent ?? ''
+      patch.textHeight = Number(d.textHeight)
+      patch.textStyle = d.textStyle
+    }
+  } else if (d.type === 'HATCH') {
+    patch.hatchPattern = d.hatchPattern || 'ANSI31'
+    patch.hatchScale = Number(d.hatchScale)
+    patch.hatchAngleDeg = Number(d.hatchAngleDeg)
+  } else if (d.arrowSize !== undefined || d.dimTextHeight !== undefined || d.dimScale !== undefined) {
+    patch.arrowSize = Number(d.arrowSize)
+    patch.dimTextHeight = Number(d.dimTextHeight)
+    patch.dimScale = Number(d.dimScale)
+    patch.dimTextOverride = d.dimTextOverride ?? ''
   }
 
   const ok = engine.applyPropertyEdit(d.objectId, patch)
@@ -966,7 +1352,7 @@ function startCommand(id: EditorCommandId) {
     return
   }
 
-  if (['MOVE', 'COPY', 'ROTATE', 'MIRROR', 'SCALE'].includes(id) && selectedIds.length === 0) {
+  if (['MOVE', 'COPY', 'MIRROR', 'SCALE'].includes(id) && selectedIds.length === 0) {
     cmdOutput.value = getInitialPrompt(id, 0)
     showToast(`${id}: select objects first, then click ${id}.`, 'warning')
     return
@@ -974,12 +1360,17 @@ function startCommand(id: EditorCommandId) {
 
   activeCmd.value = {
     id,
-    step: 0,
+    step: id === 'ROTATE' && selectedIds.length === 0 ? -1 : 0,
     points: [],
     selectedIds,
-    prompt: getInitialPrompt(id, selectedIds.length)
+    numericParam: id === 'FILLET' ? filletRadius.value : undefined,
+    textParam: id === 'DIMLINEAR' ? 'auto' : undefined,
+    prompt:
+      id === 'FILLET'
+        ? `FILLET (R = ${filletRadius.value}): Select first LINE (or type R / radius value):`
+        : getInitialPrompt(id, selectedIds.length)
   }
-  cmdGhostShapes.value = ['MOVE', 'COPY', 'ROTATE', 'MIRROR'].includes(id)
+  cmdGhostShapes.value = ['MOVE', 'COPY', 'ROTATE', 'MIRROR'].includes(id) && selectedIds.length > 0
     ? engine.getEntityPreviewShapes(selectedIds)
     : []
   interactionMode.value = 'command'
@@ -994,9 +1385,12 @@ function handleCommandPoint(rawPoint: Point2D) {
 
   const lastPt = session.points[session.points.length - 1] ?? null
   const pt =
-    orthoEnabled.value &&
+    effectiveOrtho.value &&
     lastPt &&
-    ['LINE', 'POLYLINE', 'MOVE', 'COPY', 'MIRROR'].includes(session.id)
+    (
+      ['LINE', 'POLYLINE', 'ARROW', 'MOVE', 'COPY', 'MIRROR'].includes(session.id) ||
+      (session.id === 'STRETCH' && session.points.length === 3)
+    )
       ? applyOrthoConstraint(lastPt, rawPoint)
       : rawPoint
 
@@ -1004,12 +1398,12 @@ function handleCommandPoint(rawPoint: Point2D) {
     case 'LINE': {
       session.points.push(pt)
       if (session.points.length === 1) {
-        session.prompt = 'LINE: Specify next point (click, x,y, @dx,dy, or @dist<angle):'
+        session.prompt = 'LINE: Specify next point (hold Shift for straight H/V, or x,y / @dx,dy):'
       } else {
         const a = session.points[session.points.length - 2]
         engine.drawLine(a, pt)
         syncEngineSnapshots()
-        session.prompt = 'LINE: Specify next point (Enter/ESC to finish):'
+        session.prompt = 'LINE: Specify next point (hold Shift for H/V, Enter/ESC to finish):'
       }
       cmdOutput.value = session.prompt
       break
@@ -1082,6 +1476,44 @@ function handleCommandPoint(rawPoint: Point2D) {
       break
     }
 
+    case 'XLINE_H': {
+      engine.drawXline(pt, 'H')
+      syncEngineSnapshots()
+      cmdOutput.value = `Horizontal XLINE created at Y = ${formatCoord(pt.y)}. Click next point or ESC.`
+      break
+    }
+
+    case 'XLINE_V': {
+      engine.drawXline(pt, 'V')
+      syncEngineSnapshots()
+      cmdOutput.value = `Vertical XLINE created at X = ${formatCoord(pt.x)}. Click next point or ESC.`
+      break
+    }
+
+    case 'ARROW': {
+      session.points.push(pt)
+      if (session.points.length === 1) {
+        session.prompt = 'ARROW: Click arrowhead tip point (hold Shift for straight H/V):'
+        cmdOutput.value = session.prompt
+      } else {
+        engine.drawArrow(session.points[0], pt)
+        syncEngineSnapshots()
+        cmdOutput.value = 'ARROW created. Select it to change Arrow Size in Properties.'
+        finishActiveCommand()
+      }
+      break
+    }
+
+    case 'HATCH': {
+      session.points.push(pt)
+      session.prompt =
+        session.points.length >= 3
+          ? `HATCH (${session.points.length} pts): Click next corner, or Enter / C to fill:`
+          : `HATCH (${session.points.length} pt): Click next boundary point (need at least 3):`
+      cmdOutput.value = session.prompt
+      break
+    }
+
     case 'TEXT':
     case 'MTEXT': {
       session.points = [pt]
@@ -1147,6 +1579,103 @@ function handleCommandPoint(rawPoint: Point2D) {
         session.prompt = 'SCALE: Type scale factor (e.g. 2 or 0.5) and press Enter:'
         cmdOutput.value = session.prompt
         cmdInputRef.value?.focus()
+      }
+      break
+    }
+
+    case 'STRETCH': {
+      session.points.push(pt)
+      if (session.points.length === 1) {
+        session.prompt = 'STRETCH: Click opposite corner of crossing window (green box):'
+        cmdOutput.value = session.prompt
+      } else if (session.points.length === 2) {
+        const box = normalizeBox2D(session.points[0], session.points[1])
+        cmdGhostShapes.value = engine.getStretchPreviewShapes(box)
+        session.prompt = `STRETCH (${cmdGhostShapes.value.length} item(s) matched): Click base point:`
+        cmdOutput.value = session.prompt
+      } else if (session.points.length === 3) {
+        session.prompt = 'STRETCH: Click destination point (hold Shift for straight H/V, or @dx,dy):'
+        cmdOutput.value = session.prompt
+      } else {
+        const box = normalizeBox2D(session.points[0], session.points[1])
+        const dx = pt.x - session.points[2].x
+        const dy = pt.y - session.points[2].y
+        const count = engine.stretchByCrossingWindow(box, dx, dy)
+        syncEngineSnapshots()
+        cmdOutput.value =
+          count > 0
+            ? `STRETCH: stretched ${count} object(s) (including hatches) by (${formatCoord(dx)}, ${formatCoord(dy)}).`
+            : 'STRETCH: No vertices found inside crossing window.'
+        finishActiveCommand()
+      }
+      break
+    }
+
+    case 'MLEADER': {
+      session.points.push(pt)
+      if (session.points.length === 1) {
+        session.prompt = 'MLEADER: Click landing / shoulder location:'
+        cmdOutput.value = session.prompt
+      } else {
+        session.step = 1
+        session.prompt = 'MLEADER: Type annotation callout text and press Enter:'
+        cmdOutput.value = session.prompt
+        cmdInputRef.value?.focus()
+      }
+      break
+    }
+
+    case 'DIMLINEAR': {
+      session.points.push(pt)
+      if (session.points.length === 1) {
+        session.prompt = 'DIMLINEAR: Specify second extension line origin:'
+        cmdOutput.value = session.prompt
+      } else if (session.points.length === 2) {
+        session.prompt = 'DIMLINEAR: Click dimension line location (or type H / V):'
+        cmdOutput.value = session.prompt
+      } else {
+        const mode = session.textParam === 'H' ? 'H' : session.textParam === 'V' ? 'V' : 'auto'
+        engine.drawLinearDimension(session.points[0], session.points[1], pt, mode)
+        syncEngineSnapshots()
+        cmdOutput.value = 'DIMLINEAR created.'
+        finishActiveCommand()
+      }
+      break
+    }
+
+    case 'DIMALIGNED': {
+      session.points.push(pt)
+      if (session.points.length === 1) {
+        session.prompt = 'DIMALIGNED: Specify second extension line origin:'
+        cmdOutput.value = session.prompt
+      } else if (session.points.length === 2) {
+        session.prompt = 'DIMALIGNED: Click dimension line location:'
+        cmdOutput.value = session.prompt
+      } else {
+        engine.drawAlignedDimension(session.points[0], session.points[1], pt)
+        syncEngineSnapshots()
+        cmdOutput.value = 'DIMALIGNED created.'
+        finishActiveCommand()
+      }
+      break
+    }
+
+    case 'DIMANGULAR': {
+      session.points.push(pt)
+      if (session.points.length === 1) {
+        session.prompt = 'DIMANGULAR: Specify first angle ray point:'
+        cmdOutput.value = session.prompt
+      } else if (session.points.length === 2) {
+        session.prompt = 'DIMANGULAR: Specify second angle ray point:'
+        cmdOutput.value = session.prompt
+      } else if (session.points.length === 3) {
+        session.prompt = 'DIMANGULAR: Click dimension arc location:'
+        cmdOutput.value = session.prompt
+      } else {
+        engine.drawAngularDimension(session.points[0], session.points[1], session.points[2], pt)
+        syncEngineSnapshots()
+        cmdOutput.value = 'DIMANGULAR created.'
+        finishActiveCommand()
       }
       break
     }
@@ -1268,6 +1797,19 @@ function toggleOrtho() {
   cmdOutput.value = `ORTHO ${orthoEnabled.value ? 'ON' : 'OFF'} (F8 to toggle).`
 }
 
+function setFloatingToolbarDock(dock: FloatingToolbarDock) {
+  closeMenu()
+  toolbarDockCtl?.applyState({ dock, visible: true })
+  cmdOutput.value = `Floating toolbar docked to ${dock.toUpperCase()}.`
+}
+
+function toggleFloatingToolbarVisible() {
+  closeMenu()
+  const nextVisible = !floatingToolbarState.value.visible
+  toolbarDockCtl?.applyState({ visible: nextVisible })
+  cmdOutput.value = `Floating toolbar ${nextVisible ? 'shown' : 'hidden'}.`
+}
+
 async function handleSaveAsDxf() {
   closeMenu()
   if (!engine || !activeInfo.value) return
@@ -1297,8 +1839,10 @@ async function handleSaveAsDxf() {
 
 function onOverlayWheel(e: WheelEvent) {
   if (!engine || !activeInfo.value) return
+  if (e.deltaY === 0) return
   const factor = e.deltaY < 0 ? 0.85 : 1.18
   engine.zoomAtPoint(e.clientX, e.clientY, factor)
+  viewTick.value++
   // Keep measure anchor & snap synced with the zoomed camera
   if (interactionMode.value === 'measure' && measureSvc.hasPendingPoint()) {
     const first = measureSvc.getFirstPoint()
@@ -1314,6 +1858,7 @@ function onOverlayWheel(e: WheelEvent) {
 }
 
 function onViewportPointerMove(e: PointerEvent) {
+  shiftKeyDown.value = e.shiftKey
   const el = viewportRef.value
   if (!el) return
   const rect = el.getBoundingClientRect()
@@ -1325,6 +1870,7 @@ function onViewportPointerMove(e: PointerEvent) {
     const dy = pt.y - midPanLastScreen.value.y
     midPanLastScreen.value = pt
     engine.panByScreenDelta(dx, dy)
+    viewTick.value++
     cursorScreen.value = pt
     if (interactionMode.value === 'measure' && measureSvc.hasPendingPoint()) {
       const first = measureSvc.getFirstPoint()
@@ -1370,6 +1916,7 @@ function onViewportPointerMove(e: PointerEvent) {
 }
 
 function onViewportPointerDown(e: PointerEvent) {
+  shiftKeyDown.value = e.shiftKey
   // Middle mouse button starts transparent pan even during active commands
   if (e.button === 1 && engine) {
     e.preventDefault()
@@ -1477,6 +2024,111 @@ function onViewportPointerDown(e: PointerEvent) {
       return
     }
 
+    if (s.id === 'ROTATE' && s.step === -1) {
+      const pickedId = engine.pickEntityAt(e.clientX, e.clientY)
+      if (!pickedId) {
+        cmdOutput.value = 'ROTATE: No object hit — click directly on an entity to rotate.'
+        return
+      }
+      s.selectedIds = [pickedId]
+      s.step = 0
+      cmdGhostShapes.value = engine.getEntityPreviewShapes(s.selectedIds)
+      s.prompt = 'ROTATE (1 selected): Specify base point:'
+      cmdOutput.value = s.prompt
+      return
+    }
+
+    if (s.id === 'HATCH' && hatchBoundaryMode.value === 'entity') {
+      const pickedId = engine.pickEntityAt(e.clientX, e.clientY)
+      if (!pickedId) {
+        cmdOutput.value = 'HATCH: Click directly on a closed Rectangle, Polyline, or Circle.'
+        return
+      }
+      const created = engine.drawHatchFromEntity(pickedId, {
+        patternName: hatchPattern.value,
+        scale: hatchScale.value,
+        colorIndex: hatchColorSelect.value === 'bylayer' ? null : Number(hatchColorSelect.value)
+      })
+      if (created) {
+        syncEngineSnapshots()
+        cmdOutput.value = `HATCH (${hatchPattern.value}, scale ${hatchScale.value}) created. Pick another boundary or ESC.`
+      } else {
+        cmdOutput.value = 'HATCH: Entity must be a Circle or closed Polyline/Rectangle. Switch to "Points" mode to pick corners.'
+        showToast('Select a Rectangle, Polyline, or Circle — or use Points mode.', 'warning')
+      }
+      return
+    }
+
+    if (s.id === 'MATCHPROP') {
+      const pickedId = engine.pickEntityAt(e.clientX, e.clientY)
+      if (!pickedId) {
+        cmdOutput.value = 'MATCHPROP: No object hit — click directly on an entity.'
+        return
+      }
+      if (s.selectedIds.length === 0) {
+        s.selectedIds = [pickedId]
+        s.prompt = 'MATCHPROP: Click destination object(s) to copy properties to (ESC to finish):'
+        cmdOutput.value = s.prompt
+        return
+      }
+      const ok = engine.matchEntityProperties(s.selectedIds[0], pickedId)
+      if (ok) {
+        syncEngineSnapshots()
+        cmdOutput.value = 'MATCHPROP applied! Click another destination object or ESC to finish.'
+      } else {
+        cmdOutput.value = 'MATCHPROP: Pick a different destination object.'
+      }
+      return
+    }
+
+    if (s.id === 'FILLET') {
+      const pickedId = engine.pickEntityAt(e.clientX, e.clientY)
+      if (!pickedId) {
+        cmdOutput.value = 'FILLET: No LINE hit — click directly on a LINE segment.'
+        return
+      }
+      const r = s.numericParam ?? filletRadius.value
+      if (s.selectedIds.length === 0) {
+        s.selectedIds = [pickedId]
+        s.points = [world]
+        s.prompt = `FILLET (R = ${r}): Select second LINE:`
+        cmdOutput.value = s.prompt
+        return
+      }
+      const res = engine.filletLines(s.selectedIds[0], s.points[0], pickedId, world, r)
+      if (res.ok) {
+        syncEngineSnapshots()
+        cmdOutput.value = r > 0 ? `FILLET applied (R = ${r}). Select next pair or ESC.` : 'FILLET applied (sharp corner). Select next pair or ESC.'
+      } else {
+        cmdOutput.value = `FILLET: ${res.reason ?? 'Could not fillet selected lines.'}`
+        showToast(res.reason ?? 'Could not fillet selected lines.', 'warning')
+      }
+      s.selectedIds = []
+      s.points = []
+      s.prompt = `FILLET (R = ${r}): Select first LINE (or type R / radius value):`
+      return
+    }
+
+    if (s.id === 'DIMRADIUS' || s.id === 'DIMDIAMETER') {
+      const pickedId = engine.pickEntityAt(e.clientX, e.clientY)
+      if (!pickedId) {
+        cmdOutput.value = `${s.id}: Click directly on a CIRCLE or ARC.`
+        return
+      }
+      const created =
+        s.id === 'DIMRADIUS'
+          ? engine.drawRadialDimension(pickedId, world)
+          : engine.drawDiametricDimension(pickedId, world)
+      if (created) {
+        syncEngineSnapshots()
+        cmdOutput.value = `${s.id} created. Click another CIRCLE/ARC or ESC.`
+      } else {
+        cmdOutput.value = `${s.id}: Picked entity is not a CIRCLE or ARC.`
+        showToast(`${s.id} only supports CIRCLE and ARC entities.`, 'warning')
+      }
+      return
+    }
+
     if (s.id === 'TRIM') {
       const pickedId = engine.pickEntityAt(e.clientX, e.clientY)
       if (!pickedId) {
@@ -1529,7 +2181,8 @@ function onViewportPointerUp(e: PointerEvent) {
       : null
     const rawTarget = snap ? { x: snap.x, y: snap.y } : engine.screenToWorld(e.clientX, e.clientY)
     if (rawTarget) {
-      const target = orthoEnabled.value ? applyOrthoConstraint(lastPt, rawTarget) : rawTarget
+      shiftKeyDown.value = e.shiftKey
+      const target = effectiveOrtho.value ? applyOrthoConstraint(lastPt, rawTarget) : rawTarget
       const dx = target.x - lastPt.x
       const dy = target.y - lastPt.y
       if (Math.hypot(dx, dy) > 1e-4) {
@@ -1575,6 +2228,18 @@ function onSubmitCommand() {
       engine.drawPolyline(s.points, false)
       syncEngineSnapshots()
       cmdOutput.value = `POLYLINE created (${s.points.length} vertices).`
+    } else if (s.id === 'HATCH' && s.points.length >= 3) {
+      engine.drawHatchFromPoints(s.points, {
+        patternName: hatchPattern.value,
+        scale: hatchScale.value,
+        colorIndex: hatchColorSelect.value === 'bylayer' ? null : Number(hatchColorSelect.value)
+      })
+      syncEngineSnapshots()
+      cmdOutput.value = `HATCH (${hatchPattern.value}, scale ${hatchScale.value}) created from ${s.points.length} points.`
+    } else if (s.id === 'MLEADER' && s.step === 2 && s.points.length >= 2) {
+      engine.drawMLeader(s.points[0], s.points[1], s.textParam ?? 'NOTE')
+      syncEngineSnapshots()
+      cmdOutput.value = 'MLEADER annotation created (auto text & arrow size).'
     }
     finishActiveCommand()
     return
@@ -1591,10 +2256,43 @@ function onSubmitCommand() {
       return
     }
 
+    if (s.id === 'HATCH' && upper === 'C' && s.points.length >= 3) {
+      engine.drawHatchFromPoints(s.points, {
+        patternName: hatchPattern.value,
+        scale: hatchScale.value,
+        colorIndex: hatchColorSelect.value === 'bylayer' ? null : Number(hatchColorSelect.value)
+      })
+      syncEngineSnapshots()
+      cmdOutput.value = `HATCH (${hatchPattern.value}, scale ${hatchScale.value}) created.`
+      finishActiveCommand()
+      return
+    }
+
     if (s.id === 'POLYLINE' && upper === 'C' && s.points.length >= 3) {
       engine.drawPolyline(s.points, true)
       syncEngineSnapshots()
       cmdOutput.value = `Closed POLYLINE created (${s.points.length} vertices).`
+      finishActiveCommand()
+      return
+    }
+
+    if (s.id === 'MLEADER' && s.step === 1) {
+      s.textParam = raw
+      s.step = 2
+      s.prompt = 'MLEADER: Enter text height (or press Enter for auto-scaled size):'
+      cmdOutput.value = s.prompt
+      return
+    }
+    if (s.id === 'MLEADER' && s.step === 2) {
+      const h = Number(raw)
+      engine.drawMLeader(
+        s.points[0],
+        s.points[1],
+        s.textParam ?? 'NOTE',
+        Number.isFinite(h) && h > 0 ? h : undefined
+      )
+      syncEngineSnapshots()
+      cmdOutput.value = 'MLEADER annotation created.'
       finishActiveCommand()
       return
     }
@@ -1617,6 +2315,36 @@ function onSubmitCommand() {
       syncEngineSnapshots()
       cmdOutput.value = `${s.id} created (h = ${height}).`
       finishActiveCommand()
+      return
+    }
+
+    if (s.id === 'FILLET') {
+      if (upper === 'R' || upper === 'RADIUS') {
+        s.step = 1
+        s.prompt = `FILLET: Enter new fillet radius (current ${s.numericParam ?? filletRadius.value}):`
+        cmdOutput.value = s.prompt
+        return
+      }
+      const r = Number(raw)
+      if (Number.isFinite(r) && r >= 0) {
+        filletRadius.value = r
+        s.numericParam = r
+        s.step = 0
+        s.selectedIds = []
+        s.points = []
+        s.prompt = `FILLET (R = ${r}): Select first LINE:`
+        cmdOutput.value = s.prompt
+        return
+      }
+      if (s.step === 1) {
+        cmdOutput.value = 'FILLET: Enter 0 or a positive numeric radius (e.g. 50).'
+        return
+      }
+    }
+
+    if (s.id === 'DIMLINEAR' && (upper === 'H' || upper === 'V' || upper === 'HORIZ' || upper === 'VERT')) {
+      s.textParam = upper.startsWith('H') ? 'H' : 'V'
+      cmdOutput.value = `DIMLINEAR forced to ${s.textParam === 'H' ? 'Horizontal' : 'Vertical'}. Click dimension line location:`
       return
     }
 
@@ -1718,6 +2446,93 @@ function onSubmitCommand() {
     handleToggleBackground()
     return
   }
+  if (upper === 'PURGE' || upper === 'PU') {
+    handlePurgeUnused()
+    return
+  }
+  if (upper === 'NEW' || upper === 'N') {
+    void handleNewDrawing()
+    return
+  }
+  if (upper === 'OPEN' || upper === 'OP') {
+    void openFilesDialog()
+    return
+  }
+  if (upper === 'SAVE' || upper === 'SAVEAS' || upper === 'DXF') {
+    void handleSaveAsDxf()
+    return
+  }
+  if (upper === 'ZW' || upper === 'ZOOM WINDOW') {
+    setMode('zoom-window')
+    return
+  }
+  if (upper === 'RESET' || upper === 'RV') {
+    handleResetView()
+    return
+  }
+  if (upper === 'HOLDMOVE' || upper === 'HM') {
+    startHoldDrag(false)
+    return
+  }
+  if (upper === 'HOLDCOPY' || upper === 'HC') {
+    startHoldDrag(true)
+    return
+  }
+  if (upper === 'LAYERS' || upper === 'LA') {
+    leftTab.value = 'layers'
+    toggleLeftPanel()
+    return
+  }
+  if (upper === 'BLOCKS' || upper === 'BL') {
+    leftTab.value = 'blocks'
+    showLeftPanel.value = true
+    return
+  }
+  if (upper === 'PROPERTIES' || upper === 'PR' || upper === 'PROPS') {
+    rightTab.value = 'properties'
+    toggleRightPanel()
+    return
+  }
+  if (upper === 'BCLOSE' || upper === 'BC') {
+    handleCloseBlockEditor()
+    return
+  }
+  if (upper.startsWith('BEDIT ') || upper.startsWith('BE ')) {
+    handleOpenBlockEditor(raw.replace(/^(BEDIT|BE)\s+/i, '').trim())
+    return
+  }
+  if (upper === 'BEDIT' || upper === 'BE') {
+    leftTab.value = 'blocks'
+    showLeftPanel.value = true
+    cmdOutput.value = 'Select a block in the Blocks panel and click Edit (or type BEDIT <name>).'
+    return
+  }
+  if (upper === 'MS') {
+    handleSwitchLayout('Model')
+    return
+  }
+  if (upper === 'Z') {
+    handleZoomExtents()
+    return
+  }
+  if (upper === 'R') {
+    handleRedo()
+    return
+  }
+  if (upper === 'G') {
+    toggleGrid()
+    return
+  }
+  if (upper === 'CL') {
+    engine.clearSelection()
+    cmdOutput.value = 'Selection cleared.'
+    return
+  }
+  if (upper === 'XL' || upper === 'XLINE') {
+    startCommand('XLINE_H')
+    cmdOutput.value = 'XLINE: Horizontal active (type XL V for vertical, or click XLine V).'
+    return
+  }
   if (upper.startsWith('LAYOUT ')) {
     handleSwitchLayout(raw.slice(7).trim())
     return
@@ -1769,6 +2584,10 @@ function onSubmitCommand() {
               </button>
               <button class="menu-action" disabled :title="dwgWriterReason">
                 Save As DWG <span class="menu-hint">Unavailable V1</span>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-action" :disabled="!activeInfo" @click="handlePurgeUnused">
+                Purge Unused Layers &amp; Blocks… <span class="menu-hint">PURGE</span>
               </button>
             </template>
 
@@ -1853,10 +2672,40 @@ function onSubmitCommand() {
             <template v-else-if="menu === 'Annotate'">
               <button class="menu-action" :disabled="!activeInfo" @click="startCommand('TEXT')">TEXT</button>
               <button class="menu-action" :disabled="!activeInfo" @click="startCommand('MTEXT')">MTEXT</button>
+              <button class="menu-action" :disabled="!activeInfo" @click="startCommand('ARROW')">
+                Arrow <span class="menu-hint">AR</span>
+              </button>
+              <button class="menu-action" :disabled="!activeInfo" @click="startCommand('MLEADER')">
+                MultiLeader Callout <span class="menu-hint">MLD / LE</span>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-action" :disabled="!activeInfo" @click="startCommand('DIMLINEAR')">
+                Linear Dimension <span class="menu-hint">DLI</span>
+              </button>
+              <button class="menu-action" :disabled="!activeInfo" @click="startCommand('DIMALIGNED')">
+                Aligned Dimension <span class="menu-hint">DAL</span>
+              </button>
+              <button class="menu-action" :disabled="!activeInfo" @click="startCommand('DIMANGULAR')">
+                Angular Dimension <span class="menu-hint">DAN</span>
+              </button>
+              <button class="menu-action" :disabled="!activeInfo" @click="startCommand('DIMRADIUS')">
+                Radius Dimension <span class="menu-hint">DRA</span>
+              </button>
+              <button class="menu-action" :disabled="!activeInfo" @click="startCommand('DIMDIAMETER')">
+                Diameter Dimension <span class="menu-hint">DDI</span>
+              </button>
             </template>
 
             <template v-else-if="menu === 'Layers'">
-              <button class="menu-action" @click="showLeftPanel = true; closeMenu()">Show Layer Manager</button>
+              <button class="menu-action" @click="leftTab = 'layers'; showLeftPanel = true; closeMenu()">Show Layer Manager</button>
+              <button class="menu-action" :disabled="!activeInfo" @click="leftTab = 'layers'; showLeftPanel = true; showAllLayersBar = true; closeMenu()">
+                Change Style for All Layers…
+              </button>
+              <button class="menu-action" @click="leftTab = 'blocks'; showLeftPanel = true; closeMenu()">Show Blocks Manager</button>
+              <div class="menu-sep"></div>
+              <button class="menu-action" :disabled="!activeInfo" @click="handlePurgeUnused">
+                Purge Unused Layers &amp; Blocks…
+              </button>
             </template>
 
             <template v-else-if="menu === 'Measure'">
@@ -1887,6 +2736,22 @@ function onSubmitCommand() {
               </button>
               <button class="menu-action" @click="setPreviewStyle('off')">
                 Preview: Off <span class="menu-hint">{{ previewStyle === 'off' ? '✓' : '' }}</span>
+              </button>
+              <div class="menu-sep"></div>
+              <button class="menu-action" @click="setFloatingToolbarDock('left')">
+                Viewer Toolbar: Left (Vertical) <span class="menu-hint">{{ floatingToolbarState.dock === 'left' ? '✓' : '' }}</span>
+              </button>
+              <button class="menu-action" @click="setFloatingToolbarDock('right')">
+                Viewer Toolbar: Right (Vertical) <span class="menu-hint">{{ floatingToolbarState.dock === 'right' ? '✓' : '' }}</span>
+              </button>
+              <button class="menu-action" @click="setFloatingToolbarDock('top')">
+                Viewer Toolbar: Top (Horizontal) <span class="menu-hint">{{ floatingToolbarState.dock === 'top' ? '✓' : '' }}</span>
+              </button>
+              <button class="menu-action" @click="setFloatingToolbarDock('bottom')">
+                Viewer Toolbar: Bottom (Horizontal) <span class="menu-hint">{{ floatingToolbarState.dock === 'bottom' ? '✓' : '' }}</span>
+              </button>
+              <button class="menu-action" @click="toggleFloatingToolbarVisible">
+                Viewer Toolbar: {{ floatingToolbarState.visible ? 'Hide' : 'Show' }}
               </button>
               <div class="menu-sep"></div>
               <button class="menu-action" disabled>
@@ -1980,6 +2845,25 @@ function onSubmitCommand() {
       </button>
       <button class="tb-btn" @click="handleFullscreen">Fullscreen</button>
 
+      <div class="tb-sep"></div>
+
+      <button
+        class="tb-btn"
+        :class="{ active: showLeftPanel }"
+        title="Show/Hide Layers & Blocks panel (Ctrl+2)"
+        @click="toggleLeftPanel"
+      >
+        {{ showLeftPanel ? '« Layers' : 'Layers »' }}
+      </button>
+      <button
+        class="tb-btn"
+        :class="{ active: showRightPanel }"
+        title="Show/Hide Properties & Drawing Info panel (Ctrl+1)"
+        @click="toggleRightPanel"
+      >
+        {{ showRightPanel ? 'Props »' : '« Props' }}
+      </button>
+
       <input
         ref="fileInputRef"
         class="sr-only"
@@ -2012,6 +2896,19 @@ function onSubmitCommand() {
         class="tb-btn"
         :class="{ active: activeCmd?.id === t.id }"
         :disabled="!activeInfo"
+        @click="startCommand(t.id)"
+      >
+        {{ t.label }}
+      </button>
+      <div class="tb-sep"></div>
+      <span class="strip-label">Dim</span>
+      <button
+        v-for="t in dimensionTools"
+        :key="t.id"
+        class="tb-btn"
+        :class="{ active: activeCmd?.id === t.id }"
+        :disabled="!activeInfo"
+        :title="t.title"
         @click="startCommand(t.id)"
       >
         {{ t.label }}
@@ -2059,38 +2956,203 @@ function onSubmitCommand() {
 
     <!-- Main Workspace -->
     <div class="workspace" :class="{ 'no-left': !showLeftPanel, 'no-right': !showRightPanel }">
-      <!-- Left Panel: Layers -->
+      <!-- Left Panel: Layers & Blocks -->
       <aside v-show="showLeftPanel" class="side-panel left">
-        <div class="panel-header">
-          <span>Layers</span>
-          <span>{{ visibleLayerCount }}/{{ layers.length }}</span>
+        <div class="panel-tabs">
+          <button
+            class="panel-tab"
+            :class="{ active: leftTab === 'layers' }"
+            @click="leftTab = 'layers'"
+          >
+            Layers ({{ visibleLayerCount }}/{{ layers.length }})
+          </button>
+          <button
+            class="panel-tab"
+            :class="{ active: leftTab === 'blocks' }"
+            @click="leftTab = 'blocks'"
+          >
+            Blocks ({{ blocks.length }})
+          </button>
         </div>
-        <div class="panel-body">
-          <input v-model="layerFilter" class="filter-input" type="text" placeholder="Filter layers…" />
-          <template v-if="filteredLayers.length">
-            <div
-              v-for="layer in filteredLayers"
-              :key="layer.name"
-              class="layer-row"
-              :class="{ off: layer.isOff }"
+
+        <div v-if="leftTab === 'layers'" class="panel-body">
+          <div style="display: flex; gap: 4px; margin-bottom: 6px">
+            <input
+              v-model="layerFilter"
+              class="filter-input"
+              style="margin-bottom: 0; flex: 1"
+              type="text"
+              placeholder="Filter layers…"
+            />
+            <button
+              class="tb-btn"
+              :class="{ active: showAllLayersBar }"
+              :disabled="!activeInfo || !layers.length"
+              title="Change Line Color, Line Type & Line Weight for all layers"
+              @click="showAllLayersBar = !showAllLayersBar"
             >
-              <button
-                class="layer-eye"
-                :title="layer.isOff ? 'Show layer' : 'Hide layer'"
-                @click="handleToggleLayer(layer)"
-              >
-                {{ layer.isOff ? '○' : '●' }}
-              </button>
-              <span class="layer-swatch" :style="{ backgroundColor: layer.hexColor }"></span>
-              <span class="layer-name" :title="layer.name">{{ layer.name }}</span>
-              <span class="layer-flags">
-                {{ layer.isLocked ? 'LCK' : '' }}
-                {{ layer.isFrozen ? 'FRZ' : '' }}
-              </span>
+              All
+            </button>
+            <button
+              class="tb-btn"
+              :disabled="!activeInfo"
+              title="Purge unused layers and blocks (PURGE)"
+              @click="handlePurgeUnused"
+            >
+              Purge
+            </button>
+          </div>
+
+          <div v-if="showAllLayersBar && layers.length" class="layer-bulk-box">
+            <div class="layer-bulk-title">Apply Style to All Layers ({{ layers.length }})</div>
+            <label class="layer-style-row">
+              <span>Color</span>
+              <select v-model="allLayersColor" class="layer-select">
+                <option value="keep">— Keep —</option>
+                <option v-for="c in layerColorPresets" :key="c.value" :value="String(c.value)">
+                  {{ c.label }}
+                </option>
+              </select>
+            </label>
+            <label class="layer-style-row">
+              <span>Type</span>
+              <select v-model="allLayersLineType" class="layer-select">
+                <option value="keep">— Keep —</option>
+                <option v-for="lt in availableLineTypes" :key="lt" :value="lt">{{ lt }}</option>
+              </select>
+            </label>
+            <label class="layer-style-row">
+              <span>Weight</span>
+              <select v-model="allLayersLineWeight" class="layer-select">
+                <option value="keep">— Keep —</option>
+                <option v-for="lw in LINE_WEIGHT_OPTIONS" :key="lw.value" :value="String(lw.value)">
+                  {{ lw.label }}
+                </option>
+              </select>
+            </label>
+            <button class="tb-btn primary" style="width: 100%; margin-top: 4px" @click="handleApplyAllLayersStyle">
+              Apply to All Layers
+            </button>
+          </div>
+
+          <template v-if="filteredLayers.length">
+            <div v-for="layer in filteredLayers" :key="layer.name" class="layer-item">
+              <div class="layer-row" :class="{ off: layer.isOff }">
+                <button
+                  class="layer-eye"
+                  :title="layer.isOff ? 'Show layer' : 'Hide layer'"
+                  @click="handleToggleLayer(layer)"
+                >
+                  {{ layer.isOff ? '○' : '●' }}
+                </button>
+                <button
+                  type="button"
+                  class="layer-swatch-btn"
+                  :title="`Edit color, line type & line weight for ${layer.name}`"
+                  @click="expandedLayerName = expandedLayerName === layer.name ? null : layer.name"
+                >
+                  <span class="layer-swatch" :style="{ backgroundColor: layer.hexColor }"></span>
+                </button>
+                <button
+                  type="button"
+                  class="layer-name-btn"
+                  :title="`${layer.name} — ${layer.lineType}, ${formatLineWeightLabel(layer.lineWeight)} (click to edit)`"
+                  @click="expandedLayerName = expandedLayerName === layer.name ? null : layer.name"
+                >
+                  <span class="layer-name">{{ layer.name }}</span>
+                  <span class="layer-meta">{{ layer.lineType }} · {{ formatLineWeightLabel(layer.lineWeight) }}</span>
+                </button>
+                <span class="layer-flags">
+                  {{ layer.isLocked ? 'LCK' : '' }}
+                  {{ layer.isFrozen ? 'FRZ' : '' }}
+                </span>
+              </div>
+              <div v-if="expandedLayerName === layer.name" class="layer-editor">
+                <label class="layer-style-row">
+                  <span>Color</span>
+                  <select
+                    class="layer-select"
+                    :value="String(layer.colorIndex)"
+                    @change="handleUpdateLayerStyle(layer.name, { colorIndex: Number(($event.target as HTMLSelectElement).value) })"
+                  >
+                    <option
+                      v-if="!layerColorPresets.some((c) => c.value === layer.colorIndex)"
+                      :value="String(layer.colorIndex)"
+                    >
+                      ACI {{ layer.colorIndex }}
+                    </option>
+                    <option v-for="c in layerColorPresets" :key="c.value" :value="String(c.value)">
+                      {{ c.label }}
+                    </option>
+                  </select>
+                </label>
+                <label class="layer-style-row">
+                  <span>Type</span>
+                  <select
+                    class="layer-select"
+                    :value="layer.lineType"
+                    @change="handleUpdateLayerStyle(layer.name, { lineType: ($event.target as HTMLSelectElement).value })"
+                  >
+                    <option
+                      v-if="!availableLineTypes.some((lt) => lt.toUpperCase() === layer.lineType.toUpperCase())"
+                      :value="layer.lineType"
+                    >
+                      {{ layer.lineType }}
+                    </option>
+                    <option v-for="lt in availableLineTypes" :key="lt" :value="lt">{{ lt }}</option>
+                  </select>
+                </label>
+                <label class="layer-style-row">
+                  <span>Weight</span>
+                  <select
+                    class="layer-select"
+                    :value="String(layer.lineWeight)"
+                    @change="handleUpdateLayerStyle(layer.name, { lineWeight: Number(($event.target as HTMLSelectElement).value) })"
+                  >
+                    <option v-for="lw in LINE_WEIGHT_OPTIONS" :key="lw.value" :value="String(lw.value)">
+                      {{ lw.label }}
+                    </option>
+                  </select>
+                </label>
+              </div>
             </div>
           </template>
           <div v-else class="muted" style="padding: 8px 4px">
             {{ activeInfo ? 'No matching layers.' : 'Open a drawing to inspect layers.' }}
+          </div>
+        </div>
+
+        <div v-else class="panel-body">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px">
+            <span class="muted">User Blocks</span>
+            <button
+              class="tb-btn"
+              :disabled="!activeInfo"
+              title="Purge unused blocks and layers (PURGE)"
+              @click="handlePurgeUnused"
+            >
+              Purge
+            </button>
+          </div>
+          <template v-if="blocks.length">
+            <div v-for="blk in blocks" :key="blk.name" class="block-row">
+              <div class="block-meta">
+                <div class="layer-name" :title="blk.name">{{ blk.name }}</div>
+                <div class="block-sub">
+                  {{ blk.entityCount }} obj · {{ blk.referenceCount }} ref(s)
+                </div>
+              </div>
+              <button
+                class="tb-btn"
+                :class="{ active: editingBlockName === blk.name }"
+                @click="handleOpenBlockEditor(blk.name)"
+              >
+                {{ editingBlockName === blk.name ? 'Editing' : 'Edit' }}
+              </button>
+            </div>
+          </template>
+          <div v-else class="muted" style="padding: 8px 4px">
+            {{ activeInfo ? 'No user blocks in this drawing.' : 'Open a drawing to inspect blocks.' }}
           </div>
         </div>
       </aside>
@@ -2114,18 +3176,41 @@ function onSubmitCommand() {
       >
         <div ref="canvasHostRef" class="canvas-host"></div>
 
+        <button
+          type="button"
+          class="panel-edge-toggle left"
+          :title="showLeftPanel ? 'Hide Layers & Blocks panel (Ctrl+2)' : 'Show Layers & Blocks panel (Ctrl+2)'"
+          @click="toggleLeftPanel"
+        >
+          {{ showLeftPanel ? '‹' : '›' }}
+        </button>
+        <button
+          type="button"
+          class="panel-edge-toggle right"
+          :title="showRightPanel ? 'Hide Properties & Drawing Info panel (Ctrl+1)' : 'Show Properties & Drawing Info panel (Ctrl+1)'"
+          @click="toggleRightPanel"
+        >
+          {{ showRightPanel ? '›' : '‹' }}
+        </button>
+
         <div v-if="gridVisible" class="grid-overlay"></div>
 
         <template v-if="crosshairVisible && isPointerInCanvas && interactionMode !== 'pan'">
-          <div class="crosshair-x" :style="{ top: `${cursorScreen.y}px` }"></div>
-          <div class="crosshair-y" :style="{ left: `${cursorScreen.x}px` }"></div>
+          <div class="crosshair-x" :style="{ top: `${Math.round(cursorScreen.y)}px` }"></div>
+          <div class="crosshair-y" :style="{ left: `${Math.round(cursorScreen.x)}px` }"></div>
           <div
             v-if="
               interactionMode === 'select' ||
               (interactionMode === 'drag-move' && !dragState) ||
               activeCmd?.id === 'OFFSET' ||
               activeCmd?.id === 'TRIM' ||
-              activeCmd?.id === 'EXTEND'
+              activeCmd?.id === 'EXTEND' ||
+              activeCmd?.id === 'FILLET' ||
+              activeCmd?.id === 'MATCHPROP' ||
+              (activeCmd?.id === 'HATCH' && hatchBoundaryMode === 'entity') ||
+              activeCmd?.id === 'DIMRADIUS' ||
+              activeCmd?.id === 'DIMDIAMETER' ||
+              (activeCmd?.id === 'ROTATE' && activeCmd.step === -1)
             "
             class="pickbox-square"
             :style="{ left: `${cursorScreen.x}px`, top: `${cursorScreen.y}px` }"
@@ -2151,10 +3236,38 @@ function onSubmitCommand() {
 
         <!-- Live OSNAP Markers, Command Previews & Measure Rubber-Band -->
         <svg
-          v-if="(activeSnap && activeSnapDef) || measureAnchorScreen || previewSvgShapes.length"
+          v-if="
+            (activeSnap && activeSnapDef) ||
+            measureAnchorScreen ||
+            previewSvgShapes.length ||
+            activeCmd?.id === 'XLINE_H' ||
+            activeCmd?.id === 'XLINE_V'
+          "
           class="osnap-overlay"
           aria-hidden="true"
         >
+          <line
+            v-if="activeCmd?.id === 'XLINE_H' && previewStyle !== 'off'"
+            x1="0"
+            :y1="activeSnap ? activeSnap.screenY : cursorScreen.y"
+            x2="100%"
+            :y2="activeSnap ? activeSnap.screenY : cursorScreen.y"
+            stroke="#38bdf8"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            :stroke-dasharray="previewDashAttr"
+          />
+          <line
+            v-if="activeCmd?.id === 'XLINE_V' && previewStyle !== 'off'"
+            :x1="activeSnap ? activeSnap.screenX : cursorScreen.x"
+            y1="0"
+            :x2="activeSnap ? activeSnap.screenX : cursorScreen.x"
+            y2="100%"
+            stroke="#38bdf8"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            :stroke-dasharray="previewDashAttr"
+          />
           <line
             v-if="measureAnchorScreen"
             :x1="measureAnchorScreen.x"
@@ -2174,18 +3287,19 @@ function onSubmitCommand() {
               :x2="shape.x2"
               :y2="shape.y2"
               :stroke="shape.color"
-              stroke-width="2"
+              stroke-width="2.2"
               stroke-linecap="round"
-              :stroke-dasharray="previewDashAttr"
+              :stroke-dasharray="shape.dashed ? previewDashAttr : undefined"
             />
             <polyline
               v-else-if="shape.kind === 'polyline'"
               :points="shape.pts"
               fill="none"
               :stroke="shape.color"
-              stroke-width="2"
+              stroke-width="2.2"
               stroke-linecap="round"
-              :stroke-dasharray="previewDashAttr"
+              stroke-linejoin="round"
+              :stroke-dasharray="shape.dashed ? previewDashAttr : undefined"
             />
             <circle
               v-else-if="shape.kind === 'circle'"
@@ -2194,9 +3308,9 @@ function onSubmitCommand() {
               :r="shape.r"
               fill="none"
               :stroke="shape.color"
-              stroke-width="2"
+              stroke-width="2.2"
               stroke-linecap="round"
-              :stroke-dasharray="previewDashAttr"
+              :stroke-dasharray="shape.dashed ? previewDashAttr : undefined"
             />
             <rect
               v-else-if="shape.kind === 'rect'"
@@ -2206,9 +3320,9 @@ function onSubmitCommand() {
               :height="shape.h"
               fill="none"
               :stroke="shape.color"
-              stroke-width="2"
+              stroke-width="2.2"
               stroke-linecap="round"
-              :stroke-dasharray="previewDashAttr"
+              :stroke-dasharray="shape.dashed ? previewDashAttr : undefined"
             />
           </template>
 
@@ -2284,6 +3398,52 @@ function onSubmitCommand() {
           </div>
         </div>
 
+        <div v-if="activeCmd?.id === 'HATCH'" class="hatch-options-bar">
+          <span class="hatch-title">HATCH</span>
+          <label>
+            Pattern
+            <select v-model="hatchPattern" class="layer-select">
+              <option v-for="p in COMMON_HATCH_PATTERNS" :key="p.name" :value="p.name">
+                {{ p.label }}
+              </option>
+            </select>
+          </label>
+          <label>
+            Scale
+            <input v-model.number="hatchScale" class="hatch-num" type="number" step="any" min="0.01" />
+          </label>
+          <label>
+            Color
+            <select v-model="hatchColorSelect" class="layer-select">
+              <option v-for="c in colorPresets" :key="c.value" :value="c.value">{{ c.label }}</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            class="tb-btn"
+            :class="{ active: hatchBoundaryMode === 'entity' }"
+            @click="hatchBoundaryMode = 'entity'; activeCmd.points = []"
+          >
+            Object
+          </button>
+          <button
+            type="button"
+            class="tb-btn"
+            :class="{ active: hatchBoundaryMode === 'points' }"
+            @click="hatchBoundaryMode = 'points'; activeCmd.points = []"
+          >
+            Points
+          </button>
+          <button type="button" class="tb-btn" @click="cancelActiveCommand">Done</button>
+        </div>
+
+        <div v-if="editingBlockName" class="block-editor-banner">
+          <span>Block Editor: {{ editingBlockName }}</span>
+          <button class="tb-btn primary" @click="handleCloseBlockEditor">
+            Close Block Editor
+          </button>
+        </div>
+
         <div v-if="toast" class="toast-banner" :class="toast.severity" @click="toast = null">
           {{ toast.text }}
         </div>
@@ -2320,6 +3480,15 @@ function onSubmitCommand() {
 
             <template v-else-if="selection.length === 1 && propDraft">
               <div class="section-title">Edit {{ propDraft.type }}</div>
+              <button
+                v-if="selectedBlockName"
+                type="button"
+                class="tb-btn primary"
+                style="width: 100%; justify-content: center; margin-bottom: 6px"
+                @click="handleOpenBlockEditor(selectedBlockName)"
+              >
+                Edit Block "{{ selectedBlockName }}"
+              </button>
               <form class="prop-edit-grid" @submit.prevent="handleApplyProperties">
                 <label>Layer</label>
                 <select v-model="propDraft.layer">
@@ -2377,12 +3546,97 @@ function onSubmitCommand() {
                 <template v-else-if="propDraft.type === 'TEXT' || propDraft.type === 'MTEXT'">
                   <label>Content</label>
                   <textarea v-model="propDraft.textContent"></textarea>
-                  <label>Height</label>
+                  <label>Text Style</label>
+                  <select v-model="propDraft.textStyle">
+                    <option
+                      v-if="
+                        propDraft.textStyle &&
+                        !availableTextStyles.some(
+                          (ts) => ts.toUpperCase() === propDraft?.textStyle?.toUpperCase()
+                        )
+                      "
+                      :value="propDraft.textStyle"
+                    >
+                      {{ propDraft.textStyle }}
+                    </option>
+                    <option v-for="ts in availableTextStyles" :key="ts" :value="ts">{{ ts }}</option>
+                  </select>
+                  <label>Text Height</label>
                   <input v-model.number="propDraft.textHeight" type="number" step="any" min="0.01" />
                   <label>Pos X</label>
                   <input v-model.number="propDraft.posX" type="number" step="any" />
                   <label>Pos Y</label>
                   <input v-model.number="propDraft.posY" type="number" step="any" />
+                </template>
+
+                <!-- MULTILEADER / STANDALONE ARROW -->
+                <template v-else-if="propDraft.type === 'MULTILEADER' || propDraft.type === 'MLEADER'">
+                  <label>Arrow Size</label>
+                  <input v-model.number="propDraft.arrowSize" type="number" step="any" min="0.01" />
+                  <template v-if="!propDraft.isArrowOnly">
+                    <label>Content</label>
+                    <textarea v-model="propDraft.textContent"></textarea>
+                    <label>Text Style</label>
+                    <select v-model="propDraft.textStyle">
+                      <option
+                        v-if="
+                          propDraft.textStyle &&
+                          !availableTextStyles.some(
+                            (ts) => ts.toUpperCase() === propDraft?.textStyle?.toUpperCase()
+                          )
+                        "
+                        :value="propDraft.textStyle"
+                      >
+                        {{ propDraft.textStyle }}
+                      </option>
+                      <option v-for="ts in availableTextStyles" :key="ts" :value="ts">{{ ts }}</option>
+                    </select>
+                    <label>Text Height</label>
+                    <input v-model.number="propDraft.textHeight" type="number" step="any" min="0.01" />
+                  </template>
+                </template>
+
+                <!-- HATCH -->
+                <template v-else-if="propDraft.type === 'HATCH'">
+                  <label>Pattern</label>
+                  <select v-model="propDraft.hatchPattern">
+                    <option
+                      v-if="
+                        propDraft.hatchPattern &&
+                        !COMMON_HATCH_PATTERNS.some(
+                          (p) => p.name === propDraft?.hatchPattern?.toUpperCase()
+                        )
+                      "
+                      :value="propDraft.hatchPattern"
+                    >
+                      {{ propDraft.hatchPattern }}
+                    </option>
+                    <option v-for="p in COMMON_HATCH_PATTERNS" :key="p.name" :value="p.name">
+                      {{ p.label }}
+                    </option>
+                  </select>
+                  <label>Scale</label>
+                  <input v-model.number="propDraft.hatchScale" type="number" step="any" min="0.01" />
+                  <label>Angle °</label>
+                  <input v-model.number="propDraft.hatchAngleDeg" type="number" step="any" />
+                </template>
+
+                <!-- DIMENSION -->
+                <template
+                  v-else-if="
+                    propDraft.arrowSize !== undefined ||
+                    propDraft.dimTextHeight !== undefined ||
+                    propDraft.dimScale !== undefined
+                  "
+                >
+                  <label>Arrow Size</label>
+                  <input v-model.number="propDraft.arrowSize" type="number" step="any" min="0.01" />
+                  <label>Dim Scale</label>
+                  <input v-model.number="propDraft.dimScale" type="number" step="any" min="0.01" />
+                  <label>Text Height</label>
+                  <input v-model.number="propDraft.dimTextHeight" type="number" step="any" min="0.01" />
+                  <label>Text Override</label>
+                  <input v-model="propDraft.dimTextOverride" type="text" placeholder="(auto)" />
                 </template>
 
                 <span></span>
@@ -2507,6 +3761,29 @@ function onSubmitCommand() {
       </div>
       <div class="cmd-output">{{ cmdOutput }}</div>
       <form class="cmd-row" @submit.prevent="onSubmitCommand">
+        <!-- AutoCAD-style Command Suggestion Popup -->
+        <div
+          v-if="showCmdSuggestions && cmdSuggestions.length > 0"
+          class="cmd-suggest-popup"
+          role="listbox"
+          aria-label="Command suggestions"
+        >
+          <button
+            v-for="(entry, idx) in cmdSuggestions"
+            :key="entry.command"
+            type="button"
+            role="option"
+            class="cmd-suggest-item"
+            :class="{ selected: idx === cmdSuggestIdx }"
+            :aria-selected="idx === cmdSuggestIdx"
+            @mousedown.prevent="pickCmdSuggestion(entry)"
+          >
+            <span class="cmd-suggest-name">{{ entry.command }}</span>
+            <span class="cmd-suggest-alias">{{ entry.aliases.join(', ') }}</span>
+            <span class="cmd-suggest-desc">{{ entry.description }}</span>
+          </button>
+        </div>
+
         <span class="cmd-prompt" :class="{ active: Boolean(activeCmd) }">
           {{ commandPromptLabel }}
         </span>
@@ -2515,8 +3792,10 @@ function onSubmitCommand() {
           v-model="cmdInput"
           class="cmd-input"
           type="text"
-          placeholder="Command or coords (e.g. LINE, 0,0, @500,0, @300<45, MOVE, TRIM, UNDO, HELP)…"
+          placeholder="Start typing anywhere (L, PL, C, REC, XL, M, CO, RO, TR, EX, PU, BE) or coords (x,y / @dx,dy)…"
           autocomplete="off"
+          @keydown="onCmdKeyDown"
+          @blur="showCmdSuggestions = false"
         />
         <button v-if="activeCmd" type="button" class="status-chip clickable" @click="cancelActiveCommand">
           ESC Cancel
@@ -2589,11 +3868,11 @@ function onSubmitCommand() {
 
           <button
             class="status-chip clickable"
-            :class="{ on: orthoEnabled }"
-            title="Toggle Ortho constraint (F8)"
+            :class="{ on: effectiveOrtho }"
+            title="Toggle Ortho constraint (F8) or hold Shift for temporary straight H/V lines"
             @click="toggleOrtho"
           >
-            ORTHO
+            {{ shiftKeyDown && !orthoEnabled ? 'ORTHO (SHIFT)' : 'ORTHO' }}
           </button>
           <button class="status-chip clickable" :class="{ on: gridVisible }" @click="toggleGrid">
             GRID

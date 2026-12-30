@@ -10,6 +10,10 @@ export type EditorCommandId =
   | 'CIRCLE'
   | 'ARC'
   | 'RECTANGLE'
+  | 'XLINE_H'
+  | 'XLINE_V'
+  | 'ARROW'
+  | 'HATCH'
   | 'TEXT'
   | 'MTEXT'
   | 'MOVE'
@@ -20,7 +24,28 @@ export type EditorCommandId =
   | 'OFFSET'
   | 'TRIM'
   | 'EXTEND'
+  | 'FILLET'
+  | 'STRETCH'
+  | 'MATCHPROP'
   | 'DELETE'
+  | 'MLEADER'
+  | 'DIMLINEAR'
+  | 'DIMALIGNED'
+  | 'DIMANGULAR'
+  | 'DIMRADIUS'
+  | 'DIMDIAMETER'
+
+export interface BlockSummaryInfo {
+  name: string
+  entityCount: number
+  referenceCount: number
+}
+
+export interface PurgeResult {
+  purgedLayers: string[]
+  purgedBlocks: string[]
+  totalPurged: number
+}
 
 export interface EntityEditableFields {
   objectId: string
@@ -40,11 +65,22 @@ export interface EntityEditableFields {
   radius?: number
   startAngleDeg?: number
   endAngleDeg?: number
-  // TEXT / MTEXT
+  // TEXT / MTEXT / MLEADER
   textContent?: string
   textHeight?: number
+  textStyle?: string
   posX?: number
   posY?: number
+  // DIMENSION / MLEADER / ARROW scaling
+  arrowSize?: number
+  isArrowOnly?: boolean
+  dimScale?: number
+  dimTextHeight?: number
+  dimTextOverride?: string
+  // HATCH
+  hatchPattern?: string
+  hatchScale?: number
+  hatchAngleDeg?: number
 }
 
 export interface EntityPropertyPatch {
@@ -63,8 +99,24 @@ export interface EntityPropertyPatch {
   endAngleDeg?: number
   textContent?: string
   textHeight?: number
+  textStyle?: string
   posX?: number
   posY?: number
+  arrowSize?: number
+  dimScale?: number
+  dimTextHeight?: number
+  dimTextOverride?: string
+  hatchPattern?: string
+  hatchScale?: number
+  hatchAngleDeg?: number
+}
+
+export interface HatchOptions {
+  patternName: string
+  scale: number
+  colorIndex: number | null // null = ByLayer
+  angleDeg?: number
+  layer?: string
 }
 
 export interface PreviewShape {
@@ -143,9 +195,17 @@ export interface LayerInfo {
   name: string
   colorIndex: number
   hexColor: string
+  lineType: string
+  lineWeight: number
   isOff: boolean
   isFrozen: boolean
   isLocked: boolean
+}
+
+export interface LayerPropertyPatch {
+  colorIndex?: number
+  lineType?: string
+  lineWeight?: number
 }
 
 export interface EntityPropertyEntry {
@@ -277,9 +337,18 @@ export interface CadEngineAdapter {
   getOpenTabs(): DocumentTabItem[]
   getActiveDrawingInfo(): DrawingInfo | null
   getLayers(): LayerInfo[]
+  getAvailableLineTypes(): string[]
+  getAvailableTextStyles(): string[]
   setLayerVisibility(layerName: string, visible: boolean): boolean
+  updateLayerProperties(layerName: string, patch: LayerPropertyPatch): boolean
+  updateAllLayersProperties(patch: LayerPropertyPatch): number
   getLayouts(): LayoutTabInfo[]
   switchLayout(layoutName: string): boolean
+  getBlocks(): BlockSummaryInfo[]
+  getEditingBlockName(): string | null
+  openBlockEditor(blockName: string): boolean
+  closeBlockEditor(): boolean
+  purgeUnused(): PurgeResult
   getSelection(): SelectedEntityInfo[]
   getEditableFields(objectId: string): EntityEditableFields | null
   applyPropertyEdit(objectId: string, patch: EntityPropertyPatch): boolean
@@ -309,6 +378,7 @@ export interface CadEngineAdapter {
   drawCircle(center: Point2D, radius: number, layer?: string): string
   drawArc(center: Point2D, radius: number, startAngleRad: number, endAngleRad: number, layer?: string): string
   drawRectangle(p1: Point2D, p2: Point2D, layer?: string): string
+  drawXline(basePoint: Point2D, orientation: 'H' | 'V', layer?: string): string
   drawText(position: Point2D, text: string, height: number, layer?: string): string
   drawMText(position: Point2D, text: string, height: number, width?: number, layer?: string): string
   // Stage 2 Modify commands (all reversible via Undo/Redo)
@@ -320,7 +390,21 @@ export interface CadEngineAdapter {
   offsetEntity(id: string, sidePoint: Point2D, distance: number): string | null
   trimLineAt(id: string, pickPoint: Point2D): boolean
   extendLineAt(id: string, pickPoint: Point2D): boolean
+  filletLines(idA: string, pickA: Point2D, idB: string, pickB: Point2D, radius: number): { ok: boolean; reason?: string }
+  stretchByCrossingWindow(box: BoundingBox2D, dx: number, dy: number): number
+  getStretchPreviewShapes(box: BoundingBox2D): PreviewShape[]
+  matchEntityProperties(sourceId: string, targetId: string): boolean
   deleteEntities(ids: string[]): number
+  // Annotation & Dimension commands (native MLightCAD entities, reversible via Undo/Redo)
+  drawArrow(tailPoint: Point2D, headPoint: Point2D, arrowSize?: number, layer?: string): string
+  drawHatchFromEntity(entityId: string, options: HatchOptions): string | null
+  drawHatchFromPoints(points: Point2D[], options: HatchOptions): string | null
+  drawMLeader(arrowPoint: Point2D, landingPoint: Point2D, text: string, textHeight?: number, layer?: string): string
+  drawLinearDimension(p1: Point2D, p2: Point2D, dimLinePoint: Point2D, orientation?: 'auto' | 'H' | 'V', layer?: string): string
+  drawAlignedDimension(p1: Point2D, p2: Point2D, dimLinePoint: Point2D, layer?: string): string
+  drawAngularDimension(center: Point2D, p1: Point2D, p2: Point2D, arcPoint: Point2D, layer?: string): string
+  drawRadialDimension(entityId: string, pickPoint: Point2D, layer?: string): string | null
+  drawDiametricDimension(entityId: string, pickPoint: Point2D, layer?: string): string | null
   // Undo / Redo & Dirty state
   undo(): string | null
   redo(): string | null

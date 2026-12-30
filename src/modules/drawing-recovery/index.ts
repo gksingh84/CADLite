@@ -28,6 +28,7 @@ export interface PersistedSessionState {
 
 const DB_NAME = 'cad-lite-local-db'
 const DB_VERSION = 2
+export const MAX_SNAPSHOT_BYTES = 50 * 1024 * 1024
 
 export class DrawingRecoveryService {
   private dbPromise: Promise<IDBPDatabase> | null = null
@@ -88,8 +89,17 @@ export class DrawingRecoveryService {
     buffer: ArrayBuffer
   ): Promise<boolean> {
     try {
-      // Avoid bloating IndexedDB with giant files (25 MB cap per file).
-      if (buffer.byteLength > 25 * 1024 * 1024) return false
+      if (buffer.byteLength === 0) {
+        console.warn(`[CAD Lite] Refused to snapshot empty/detached buffer for "${fileName}".`)
+        return false
+      }
+      // Avoid bloating IndexedDB with extremely large files.
+      if (buffer.byteLength > MAX_SNAPSHOT_BYTES) {
+        console.warn(
+          `[CAD Lite] "${fileName}" (${buffer.byteLength} bytes) exceeds ${MAX_SNAPSHOT_BYTES} byte local session cap.`
+        )
+        return false
+      }
       const db = await this.getDb()
       const snap: RecoverySnapshot = {
         id: fileName,
@@ -101,7 +111,8 @@ export class DrawingRecoveryService {
       }
       await db.put('snapshots', snap)
       return true
-    } catch {
+    } catch (err) {
+      console.warn(`[CAD Lite] Failed to save snapshot for "${fileName}":`, err)
       return false
     }
   }
@@ -136,7 +147,7 @@ export class DrawingRecoveryService {
   async saveSession(
     tabs: PersistedSessionTab[],
     activeFileName: string | null
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       const db = await this.getDb()
       const record: PersistedSessionState = {
@@ -146,8 +157,10 @@ export class DrawingRecoveryService {
         updatedAt: Date.now()
       }
       await db.put('session', record)
-    } catch {
-      // ignore
+      return true
+    } catch (err) {
+      console.warn('[CAD Lite] Failed to save session metadata:', err)
+      return false
     }
   }
 

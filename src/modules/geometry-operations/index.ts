@@ -297,3 +297,207 @@ export function computeExtendedLine(
     ? { start: { ...target.start }, end: bestPt }
     : { start: bestPt, end: { ...target.end } }
 }
+
+export interface FilletArc2D {
+  center: Point2D
+  radius: number
+  startAngleRad: number
+  endAngleRad: number
+}
+
+export interface FilletComputationResult {
+  ok: boolean
+  reason?: string
+  lineA?: LineSegment2D
+  lineB?: LineSegment2D
+  arc?: FilletArc2D | null
+}
+
+/**
+ * Computes a 2D fillet between two line segments using the picked side of each line.
+ * - `radius === 0` produces a sharp corner (trim/extend both lines to their intersection).
+ * - `radius > 0` trims/extends both lines to the tangent points and returns a CCW minor arc.
+ */
+export function computeFilletLines(
+  segA: LineSegment2D,
+  pickA: Point2D,
+  segB: LineSegment2D,
+  pickB: Point2D,
+  radius: number
+): FilletComputationResult {
+  if (!Number.isFinite(radius) || radius < 0) {
+    return { ok: false, reason: 'Fillet radius must be zero or a positive number.' }
+  }
+
+  const hit = intersectLinesParametric(segA.start, segA.end, segB.start, segB.end)
+  if (!hit) {
+    return { ok: false, reason: 'Selected lines are parallel and cannot be filleted.' }
+  }
+  const inter = hit.point
+
+  const projectUnitRay = (seg: LineSegment2D, pick: Point2D) => {
+    const dx = seg.end.x - seg.start.x
+    const dy = seg.end.y - seg.start.y
+    const len = Math.hypot(dx, dy)
+    if (len < 1e-9) return null
+    const ux = dx / len
+    const uy = dy / len
+    const pickProj = (pick.x - inter.x) * ux + (pick.y - inter.y) * uy
+    const startProj = (seg.start.x - inter.x) * ux + (seg.start.y - inter.y) * uy
+    const endProj = (seg.end.x - inter.x) * ux + (seg.end.y - inter.y) * uy
+
+    // Choose direction pointing toward the picked side; fallback to longer side if picked right at vertex
+    let sign = 1
+    if (Math.abs(pickProj) > 1e-6) {
+      sign = pickProj >= 0 ? 1 : -1
+    } else {
+      sign = Math.abs(endProj) >= Math.abs(startProj) ? 1 : -1
+    }
+    const dir = { x: ux * sign, y: uy * sign }
+    const sDist = startProj * sign
+    const eDist = endProj * sign
+    const farPoint = eDist >= sDist ? seg.end : seg.start
+    const farDist = Math.max(sDist, eDist)
+    return { dir, farPoint, farDist }
+  }
+
+  const rayA = projectUnitRay(segA, pickA)
+  const rayB = projectUnitRay(segB, pickB)
+  if (!rayA || !rayB) {
+    return { ok: false, reason: 'One of the selected lines has zero length.' }
+  }
+
+  if (radius <= 1e-6) {
+    return {
+      ok: true,
+      lineA: { start: { ...rayA.farPoint }, end: { ...inter } },
+      lineB: { start: { ...rayB.farPoint }, end: { ...inter } },
+      arc: null
+    }
+  }
+
+  const dot = Math.max(-1, Math.min(1, rayA.dir.x * rayB.dir.x + rayA.dir.y * rayB.dir.y))
+  const theta = Math.acos(dot)
+  if (theta < 1e-4 || Math.PI - theta < 1e-4) {
+    return { ok: false, reason: 'Selected lines are collinear — cannot create fillet arc.' }
+  }
+
+  const half = theta / 2
+  const tanDist = radius / Math.tan(half)
+  const centerDist = radius / Math.sin(half)
+
+  if (tanDist >= rayA.farDist - 1e-6 || tanDist >= rayB.farDist - 1e-6) {
+    return {
+      ok: false,
+      reason: `Radius ${radius} is too large for the picked line length(s). Use a smaller radius.`
+    }
+  }
+
+  const tA = { x: inter.x + rayA.dir.x * tanDist, y: inter.y + rayA.dir.y * tanDist }
+  const tB = { x: inter.x + rayB.dir.x * tanDist, y: inter.y + rayB.dir.y * tanDist }
+
+  const bx = rayA.dir.x + rayB.dir.x
+  const by = rayA.dir.y + rayB.dir.y
+  const bLen = Math.hypot(bx, by)
+  if (bLen < 1e-9) {
+    return { ok: false, reason: 'Cannot compute fillet bisector.' }
+  }
+  const center = {
+    x: inter.x + (bx / bLen) * centerDist,
+    y: inter.y + (by / bLen) * centerDist
+  }
+
+  const normAngle = (a: number) => ((a % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)
+  const a1 = normAngle(Math.atan2(tA.y - center.y, tA.x - center.x))
+  const a2 = normAngle(Math.atan2(tB.y - center.y, tB.x - center.x))
+  const span12 = normAngle(a2 - a1)
+  const startAngleRad = span12 <= Math.PI ? a1 : a2
+  const endAngleRad = span12 <= Math.PI ? a2 : a1
+
+  return {
+    ok: true,
+    lineA: { start: { ...rayA.farPoint }, end: tA },
+    lineB: { start: { ...rayB.farPoint }, end: tB },
+    arc: { center, radius, startAngleRad, endAngleRad }
+  }
+}
+
+export const LINE_WEIGHT_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: -3, label: 'Default' },
+  { value: 0, label: '0.00 mm' },
+  { value: 5, label: '0.05 mm' },
+  { value: 9, label: '0.09 mm' },
+  { value: 13, label: '0.13 mm' },
+  { value: 15, label: '0.15 mm' },
+  { value: 18, label: '0.18 mm' },
+  { value: 20, label: '0.20 mm' },
+  { value: 25, label: '0.25 mm' },
+  { value: 30, label: '0.30 mm' },
+  { value: 35, label: '0.35 mm' },
+  { value: 40, label: '0.40 mm' },
+  { value: 50, label: '0.50 mm' },
+  { value: 60, label: '0.60 mm' },
+  { value: 70, label: '0.70 mm' },
+  { value: 80, label: '0.80 mm' },
+  { value: 90, label: '0.90 mm' },
+  { value: 100, label: '1.00 mm' },
+  { value: 140, label: '1.40 mm' },
+  { value: 200, label: '2.00 mm' },
+  { value: 211, label: '2.11 mm' }
+]
+
+export function formatLineWeightLabel(value: number): string {
+  const found = LINE_WEIGHT_OPTIONS.find((o) => o.value === value)
+  if (found) return found.label
+  if (value === -1) return 'ByLayer'
+  if (value === -2) return 'ByBlock'
+  return `${(value / 100).toFixed(2)} mm`
+}
+
+export const STANDARD_LINETYPE_NAMES = [
+  'Continuous',
+  'DASHED',
+  'DASHDOT',
+  'CENTER',
+  'HIDDEN',
+  'DOT',
+  'PHANTOM'
+] as const
+
+export const STANDARD_TEXT_STYLE_NAMES = [
+  'Standard',
+  'SIMPLEX',
+  'ROMANC',
+  'ROMANS',
+  'COMPLEX',
+  'Times New Roman',
+  'S3',
+  'TXT',
+  'ISOCP',
+  'ARIAL',
+  'CALIBRI'
+] as const
+
+export const COMMON_HATCH_PATTERNS: Array<{ name: string; label: string }> = [
+  { name: 'ANSI31', label: 'ANSI31 (45° Section)' },
+  { name: 'ANSI32', label: 'ANSI32 (Double Steel)' },
+  { name: 'ANSI37', label: 'ANSI37 (Cross Hatch)' },
+  { name: 'AR-CONC', label: 'AR-CONC (RCC / Concrete)' },
+  { name: 'SOLID', label: 'SOLID (Solid Fill)' },
+  { name: 'BRICK', label: 'BRICK (Brickwork)' },
+  { name: 'NET', label: 'NET (Square Grid)' },
+  { name: 'ANGLE', label: 'ANGLE (Steel Angle)' },
+  { name: 'GRAVEL', label: 'GRAVEL (Gravel / Fill)' },
+  { name: 'DASH', label: 'DASH (Dashed Fill)' }
+]
+
+/**
+ * Formats a numeric dimension value in mm:
+ * - No decimal places for exact integers (`1000` -> `"1000"`).
+ * - Rounded to at most 2 decimal places with trailing zeroes stripped (`1000.50` -> `"1000.5"`, `1000.456` -> `"1000.46"`).
+ */
+export function formatDimensionValueMm(value: number): string {
+  if (!Number.isFinite(value)) return '0'
+  const rounded = Math.round(value * 100) / 100
+  return Number.isInteger(rounded) ? String(rounded) : String(Number(rounded.toFixed(2)))
+}

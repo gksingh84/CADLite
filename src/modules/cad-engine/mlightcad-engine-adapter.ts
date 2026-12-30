@@ -6,6 +6,7 @@ import {
   type AcApDocument
 } from '@mlightcad/cad-simple-viewer'
 import { FontManager } from '@mlightcad/mtext-renderer'
+import { AcCmColor } from '@mlightcad/common'
 import {
   AcDbLine,
   AcDbOsnapMode,
@@ -15,7 +16,9 @@ import {
   type AcDbDatabase,
   type AcDbEntity
 } from '@mlightcad/data-model'
+import type { AcGiLineWeight } from '@mlightcad/graphic-interface'
 import type {
+  BlockSummaryInfo,
   BoundingBox2D,
   CadEngineAdapter,
   CadEngineCallbacks,
@@ -29,12 +32,16 @@ import type {
   DxfExportResult,
   EntityEditableFields,
   EntityPropertyPatch,
+  HatchOptions,
   LayerInfo,
+  LayerPropertyPatch,
   LayoutTabInfo,
   OsnapModeKey,
   OsnapPointResult,
   OsnapSettings,
   Point2D,
+  PreviewShape,
+  PurgeResult,
   SelectedEntityInfo,
   UndoRedoState,
   ViewInteractionMode
@@ -42,7 +49,12 @@ import type {
 import { DxfReaderAdapter } from '../dxf-reader'
 import { DxfWriterAdapter } from '../dxf-writer'
 import { ErrorHandlingService, isUnsupportedEntityType } from '../error-handling'
-import { aciToHex, formatUnits } from '../geometry-operations'
+import {
+  aciToHex,
+  formatUnits,
+  STANDARD_LINETYPE_NAMES,
+  STANDARD_TEXT_STYLE_NAMES
+} from '../geometry-operations'
 import { extractEntityInfo } from '../properties'
 import { UndoRedoService, type UndoableCommand } from '../undo-redo'
 import {
@@ -51,26 +63,51 @@ import {
   buildRotateAboutMatrix,
   buildScaleAboutMatrix,
   buildTranslateMatrix,
+  collectStretchPreviewShapes,
+  createAlignedDimensionEntity,
+  createAngularDimensionEntity,
   createArcEntity,
+  createArrowEntity,
   createCircleEntity,
+  createDiametricDimensionEntity,
+  createHatchFromEntity,
+  createHatchFromPoints,
+  createLinearDimensionEntity,
   createLineEntity,
+  createMLeaderEntity,
   createMTextEntity,
   createOffsetEntity,
   createPolylineEntity,
+  createRadialDimensionEntity,
   createRectangleEntity,
   createTextEntity,
+  createXlineEntity,
+  ensureDimArrowResources,
+  ensureLinetypeExists,
   extractPreviewShapesFromEntity,
   findEntitiesByIds,
   findEntityById,
   getEntityEditableFields,
+  listUserBlocks,
+  makeAppendDimensionCommand,
   makeAppendEntityCommand,
   makeCopyEntitiesCommand,
   makeEraseEntitiesCommand,
   makeExtendLineCommand,
+  makeFilletLinesCommand,
+  makeMatchPropertiesCommand,
   makePropertyEditCommand,
+  makeStretchCommand,
   makeTransformEntitiesCommand,
-  makeTrimLineCommand
+  makeTrimLineCommand,
+  purgeUnusedResources
 } from './entity-ops'
+import {
+  ZOOM_TO_EXACT_MARGIN,
+  ZOOM_WINDOW_MARGIN,
+  computePannedViewBox,
+  computeZoomedViewBox
+} from './viewport-math'
 
 const OSNAP_KEY_TO_ACDB: Record<OsnapModeKey, AcDbOsnapMode> = {
   endpoint: AcDbOsnapMode.EndPoint,
@@ -107,6 +144,7 @@ interface DocMeta {
   history: UndoRedoService
   info: DrawingInfo
   docRef: AcApDocument
+  editingBlock: { blockName: string; btrId: string; returnSpaceId: string } | null
 }
 
 export class MLightCadEngineAdapter implements CadEngineAdapter {
@@ -123,6 +161,21 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
   private containerEl: HTMLElement | null = null
   private currentMode: ViewInteractionMode = 'select'
   private listenersBound = false
+  private readonly onContainerPointerDownCapture = (e: PointerEvent): void => {
+    if (this.currentMode !== 'select' || e.button !== 0 || !(e.ctrlKey || e.metaKey)) return
+    const view = this.docManager?.curView
+    if (!view) return
+    e.preventDefault()
+    e.stopPropagation()
+    const pickedId = this.pickEntityAt(e.clientX, e.clientY)
+    if (!pickedId) return
+    if (view.selectionSet.has(pickedId)) {
+      view.selectionSet.delete(pickedId)
+    } else {
+      view.selectionSet.add(pickedId)
+    }
+    this.callbacks.onSelectionChange?.(this.getSelection())
+  }
   private osnapSettings: OsnapSettings = {
     enabled: true,
     modes: ['endpoint', 'midpoint', 'center', 'quadrant', 'intersection', 'insertion'],
@@ -222,6 +275,7 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
   }
 
   dispose(): void {
+    this.containerEl?.removeEventListener('pointerdown', this.onContainerPointerDownCapture, true)
     this.docMetaById.clear()
     this.activeDocId = null
     this.containerEl = null
@@ -282,9 +336,21 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
       isDirty: false,
       history: new UndoRedoService(200),
       info,
-      docRef: doc
+      docRef: doc,
+      editingBlock: null
     })
     this.activeDocId = id
+
+    // Match the 20px visual pickbox square (ACDB_PICKBOX_DEFAULT is only 3px => 1.5px radius!).
+    const view = dm.curView
+    if (view) {
+      view.selectionBoxSize = 10
+    }
+    try {
+      AcDbSysVarManager.instance().setVar('PICKBOX', 20, db)
+    } catch {
+      // non-fatal
+    }
 
     // Re-bind listeners in case the active view was initialized lazily on first document open.
     this.bindViewListeners()
@@ -379,12 +445,58 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
         name: layer.name,
         colorIndex: aci,
         hexColor: aciToHex(aci),
+        lineType: layer.linetype || 'Continuous',
+        lineWeight: typeof layer.lineWeight === 'number' ? layer.lineWeight : -3,
         isOff: layer.isOff,
         isFrozen: layer.isFrozen,
         isLocked: layer.isLocked
       })
     }
     return layers.sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  getAvailableLineTypes(): string[] {
+    const seen = new Set<string>()
+    const list: string[] = []
+    const add = (name: string) => {
+      const clean = name.trim()
+      if (!clean) return
+      const key = clean.toUpperCase()
+      if (!seen.has(key)) {
+        seen.add(key)
+        list.push(clean)
+      }
+    }
+    for (const std of STANDARD_LINETYPE_NAMES) add(std)
+    const db = this.getActiveDatabase()
+    if (db) {
+      for (const rec of db.tables.linetypeTable.newIterator()) {
+        if (rec.name) add(rec.name)
+      }
+    }
+    return list
+  }
+
+  getAvailableTextStyles(): string[] {
+    const seen = new Set<string>()
+    const list: string[] = []
+    const add = (name: string) => {
+      const clean = name.trim()
+      if (!clean) return
+      const key = clean.toUpperCase()
+      if (!seen.has(key)) {
+        seen.add(key)
+        list.push(clean)
+      }
+    }
+    for (const std of STANDARD_TEXT_STYLE_NAMES) add(std)
+    const db = this.getActiveDatabase()
+    if (db) {
+      for (const rec of db.tables.textStyleTable.newIterator()) {
+        if (rec.name) add(rec.name)
+      }
+    }
+    return list
   }
 
   setLayerVisibility(layerName: string, visible: boolean): boolean {
@@ -403,6 +515,81 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
       // Fallback: property updated on record
     }
     return true
+  }
+
+  private applyPatchToLayerRecord(
+    db: AcDbDatabase,
+    layer: NonNullable<ReturnType<AcDbDatabase['tables']['layerTable']['getAt']>>,
+    patch: LayerPropertyPatch
+  ): boolean {
+    const changes: { color?: AcCmColor; linetype?: string; lineWeight?: AcGiLineWeight } = {}
+    let changed = false
+
+    if (patch.colorIndex !== undefined && Number.isFinite(patch.colorIndex)) {
+      const color = new AcCmColor()
+      color.colorIndex = patch.colorIndex
+      layer.color = color
+      changes.color = color
+      changed = true
+    }
+
+    if (patch.lineType !== undefined && patch.lineType.trim()) {
+      const resolvedLt = ensureLinetypeExists(db, patch.lineType)
+      layer.linetype = resolvedLt
+      changes.linetype = resolvedLt
+      changed = true
+    }
+
+    if (patch.lineWeight !== undefined && Number.isFinite(patch.lineWeight)) {
+      layer.lineWeight = patch.lineWeight as AcGiLineWeight
+      changes.lineWeight = patch.lineWeight as AcGiLineWeight
+      changed = true
+    }
+
+    if (changed) {
+      try {
+        this.docManager?.curView?.updateLayer(layer, changes)
+      } catch {
+        // fallback to regen below
+      }
+    }
+    return changed
+  }
+
+  updateLayerProperties(layerName: string, patch: LayerPropertyPatch): boolean {
+    const db = this.getActiveDatabase()
+    const meta = this.getActiveMeta()
+    if (!db || !meta) return false
+
+    const layer = db.tables.layerTable.getAt(layerName)
+    if (!layer) return false
+
+    const changed = this.applyPatchToLayerRecord(db, layer, patch)
+    if (changed) {
+      meta.isDirty = true
+      this.regenActiveDatabase()
+      this.callbacks.onDocumentsChange?.(this.getOpenTabs())
+    }
+    return changed
+  }
+
+  updateAllLayersProperties(patch: LayerPropertyPatch): number {
+    const db = this.getActiveDatabase()
+    const meta = this.getActiveMeta()
+    if (!db || !meta) return 0
+
+    let count = 0
+    for (const layer of db.tables.layerTable.newIterator()) {
+      if (this.applyPatchToLayerRecord(db, layer, patch)) {
+        count++
+      }
+    }
+    if (count > 0) {
+      meta.isDirty = true
+      this.regenActiveDatabase()
+      this.callbacks.onDocumentsChange?.(this.getOpenTabs())
+    }
+    return count
   }
 
   getLayouts(): LayoutTabInfo[] {
@@ -491,18 +678,112 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
     return list
   }
 
+  getBlocks(): BlockSummaryInfo[] {
+    const db = this.getActiveDatabase()
+    if (!db) return []
+    return listUserBlocks(db)
+  }
+
+  getEditingBlockName(): string | null {
+    return this.getActiveMeta()?.editingBlock?.blockName ?? null
+  }
+
+  openBlockEditor(blockName: string): boolean {
+    const dm = this.docManager
+    const db = this.getActiveDatabase()
+    const meta = this.getActiveMeta()
+    if (!dm || !db || !meta) return false
+
+    const trimmed = blockName.trim()
+    if (!trimmed || trimmed.startsWith('*')) return false
+    const btr = db.tables.blockTable.getAt(trimmed)
+    if (!btr) return false
+
+    const returnSpaceId = meta.editingBlock
+      ? meta.editingBlock.returnSpaceId
+      : db.currentSpaceId || db.tables.blockTable.modelSpace.objectId
+
+    meta.editingBlock = {
+      blockName: btr.name,
+      btrId: btr.objectId,
+      returnSpaceId
+    }
+
+    const view = dm.curView
+    try {
+      db.currentSpaceId = btr.objectId
+      view.ensureLayoutView(btr.objectId)
+      view.activeLayoutBtrId = btr.objectId
+      if (typeof view.ensureLayoutEntitiesLoaded === 'function') {
+        void view.ensureLayoutEntitiesLoaded(btr.objectId)
+      }
+      view.zoomToFitDrawing(undefined, btr.objectId)
+    } catch {
+      // non-fatal
+    }
+
+    this.clearSelection()
+    meta.info = this.extractDrawingInfo(db, meta.id, meta.fileName, meta.format, meta.loadTimeMs)
+    return true
+  }
+
+  closeBlockEditor(): boolean {
+    const dm = this.docManager
+    const db = this.getActiveDatabase()
+    const meta = this.getActiveMeta()
+    if (!dm || !db || !meta || !meta.editingBlock) return false
+
+    const returnSpaceId = meta.editingBlock.returnSpaceId
+    meta.editingBlock = null
+
+    const view = dm.curView
+    try {
+      db.currentSpaceId = returnSpaceId
+      db.alignTilemodeToCurrentSpace()
+      view.ensureLayoutView(returnSpaceId)
+      view.activeLayoutBtrId = returnSpaceId
+      void db.regen()
+      view.zoomToFitDrawing(undefined, returnSpaceId)
+    } catch {
+      // non-fatal
+    }
+
+    this.clearSelection()
+    meta.info = this.extractDrawingInfo(db, meta.id, meta.fileName, meta.format, meta.loadTimeMs)
+    this.callbacks.onDocumentsChange?.(this.getOpenTabs())
+    return true
+  }
+
+  purgeUnused(): PurgeResult {
+    const { db, meta } = this.requireActiveDoc()
+    if (meta.editingBlock) {
+      this.closeBlockEditor()
+    }
+    const result = purgeUnusedResources(db)
+    if (result.totalPurged > 0) {
+      meta.isDirty = true
+      meta.history.clear()
+      meta.info = this.extractDrawingInfo(db, meta.id, meta.fileName, meta.format, meta.loadTimeMs)
+      this.regenActiveDatabase()
+      this.callbacks.onDocumentsChange?.(this.getOpenTabs())
+      this.callbacks.onHistoryChange?.(this.getHistoryState())
+    }
+    return result
+  }
+
   getSelection(): SelectedEntityInfo[] {
     const dm = this.docManager
     const db = this.getActiveDatabase()
+    const meta = this.getActiveMeta()
     if (!dm || !db) return []
 
     const ids = dm.curView?.selectionSet?.ids ?? []
     const units = formatUnits(db.insunits)
     const items: SelectedEntityInfo[] = []
 
-    const modelSpace = db.tables.blockTable.modelSpace
+    const space = this.getActiveEditSpace(db, meta)
     const entityMap = new Map<string, AcDbEntity>()
-    for (const entity of modelSpace.newIterator()) {
+    for (const entity of space.newIterator()) {
       if (ids.includes(entity.objectId)) {
         entityMap.set(entity.objectId, entity)
       }
@@ -516,6 +797,14 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
     }
 
     return items
+  }
+
+  private getActiveEditSpace(db: AcDbDatabase, meta: DocMeta | null) {
+    if (meta?.editingBlock) {
+      const btr = db.tables.blockTable.getAt(meta.editingBlock.blockName)
+      if (btr) return btr
+    }
+    return db.tables.blockTable.modelSpace
   }
 
   clearSelection(): void {
@@ -551,27 +840,21 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
     const el = this.containerEl
     if (!view || !el || !Number.isFinite(factor) || factor <= 0) return
     const rect = el.getBoundingClientRect()
-    const w = el.clientWidth || rect.width || 800
-    const h = el.clientHeight || rect.height || 600
+    const w = view.width || el.clientWidth || rect.width || 800
+    const h = view.height || el.clientHeight || rect.height || 600
     const localX = clientX - rect.left
     const localY = clientY - rect.top
     try {
       const anchor = view.screenToWorld({ x: localX, y: localY })
       const p1 = view.screenToWorld({ x: 0, y: 0 })
       const p2 = view.screenToWorld({ x: w, y: h })
-      const minX = Math.min(p1.x, p2.x)
-      const maxX = Math.max(p1.x, p2.x)
-      const minY = Math.min(p1.y, p2.y)
-      const maxY = Math.max(p1.y, p2.y)
-
-      const nextMinX = anchor.x - (anchor.x - minX) * factor
-      const nextMaxX = anchor.x + (maxX - anchor.x) * factor
-      const nextMinY = anchor.y - (anchor.y - minY) * factor
-      const nextMaxY = anchor.y + (maxY - anchor.y) * factor
-
-      if (nextMaxX > nextMinX && nextMaxY > nextMinY) {
-        view.zoomTo(new AcGeBox2d({ x: nextMinX, y: nextMinY }, { x: nextMaxX, y: nextMaxY }), 0)
-      }
+      const next = computeZoomedViewBox(p1, p2, anchor, factor)
+      if (!next) return
+      const box = new AcGeBox2d()
+        .expandByPoint({ x: next.minX, y: next.minY })
+        .expandByPoint({ x: next.maxX, y: next.maxY })
+      // MLightCAD's AcTrBaseView.zoomTo treats margin as a multiplier (1.0 = exact fit).
+      view.zoomTo(box, ZOOM_TO_EXACT_MARGIN)
     } catch {
       // ignore if camera not initialized yet
     }
@@ -581,20 +864,17 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
     const view = this.docManager?.curView
     const el = this.containerEl
     if (!view || !el) return
-    const w = el.clientWidth || 800
-    const h = el.clientHeight || 600
+    const w = view.width || el.clientWidth || 800
+    const h = view.height || el.clientHeight || 600
     try {
       const p1 = view.screenToWorld({ x: 0, y: 0 })
       const p2 = view.screenToWorld({ x: w, y: h })
-      const worldPerPxX = (p2.x - p1.x) / w
-      const worldPerPxY = (p2.y - p1.y) / h
-      const shiftX = -dxPx * worldPerPxX
-      const shiftY = -dyPx * worldPerPxY
-      const minX = Math.min(p1.x, p2.x) + shiftX
-      const maxX = Math.max(p1.x, p2.x) + shiftX
-      const minY = Math.min(p1.y, p2.y) + shiftY
-      const maxY = Math.max(p1.y, p2.y) + shiftY
-      view.zoomTo(new AcGeBox2d({ x: minX, y: minY }, { x: maxX, y: maxY }), 0)
+      const next = computePannedViewBox(p1, p2, w, h, dxPx, dyPx)
+      if (!next) return
+      const box = new AcGeBox2d()
+        .expandByPoint({ x: next.minX, y: next.minY })
+        .expandByPoint({ x: next.maxX, y: next.maxY })
+      view.zoomTo(box, ZOOM_TO_EXACT_MARGIN)
     } catch {
       // ignore if camera not initialized yet
     }
@@ -611,9 +891,11 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
   zoomWindow(box: BoundingBox2D): void {
     const view = this.docManager?.curView
     if (!view) return
-    const geBox = new AcGeBox2d({ x: box.minX, y: box.minY }, { x: box.maxX, y: box.maxY })
+    const geBox = new AcGeBox2d()
+      .expandByPoint({ x: box.minX, y: box.minY })
+      .expandByPoint({ x: box.maxX, y: box.maxY })
     if (!geBox.isEmpty()) {
-      view.zoomTo(geBox, 0.05)
+      view.zoomTo(geBox, ZOOM_WINDOW_MARGIN)
     }
   }
 
@@ -736,7 +1018,8 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
   getEditableFields(objectId: string): EntityEditableFields | null {
     const db = this.getActiveDatabase()
     if (!db) return null
-    const entity = findEntityById(db, objectId)
+    const space = this.getActiveEditSpace(db, this.getActiveMeta())
+    const entity = findEntityById(db, objectId, space)
     return entity ? getEntityEditableFields(entity) : null
   }
 
@@ -744,11 +1027,24 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
     const db = this.getActiveDatabase()
     const meta = this.getActiveMeta()
     if (!db || !meta) return false
-    const entity = findEntityById(db, objectId)
+    const space = this.getActiveEditSpace(db, meta)
+    const entity = findEntityById(db, objectId, space)
     if (!entity) return false
 
     this.commitCommand(meta, makePropertyEditCommand(db, entity, patch))
     this.syncEntityUpdateToView([entity])
+    if (
+      patch.arrowSize !== undefined ||
+      patch.dimScale !== undefined ||
+      patch.dimTextHeight !== undefined ||
+      patch.dimTextOverride !== undefined ||
+      patch.textStyle !== undefined ||
+      patch.hatchPattern !== undefined ||
+      patch.hatchScale !== undefined ||
+      patch.hatchAngleDeg !== undefined
+    ) {
+      this.regenActiveDatabase()
+    }
     this.callbacks.onSelectionChange?.(this.getSelection())
     return true
   }
@@ -760,8 +1056,8 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
     const rect = el.getBoundingClientRect()
     try {
       const world = view.screenToWorld({ x: clientX - rect.left, y: clientY - rect.top })
-      // Use a generous 12px hit radius so thin lines/arcs are easy to grab.
-      const hits = view.pick(world, 12)
+      // Match the larger 20px AutoCAD-style pickbox square so lines/arcs are easy to pick.
+      const hits = view.pick(world, 20)
       const valid = (hits ?? []).find(
         (h) => h.id && (h.children === undefined || h.children.length > 0)
       )
@@ -774,7 +1070,8 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
   getEntityPreviewShapes(ids: string[]) {
     const db = this.getActiveDatabase()
     if (!db || ids.length === 0) return []
-    const entities = findEntitiesByIds(db, ids)
+    const space = this.getActiveEditSpace(db, this.getActiveMeta())
+    const entities = findEntitiesByIds(db, ids, space)
     const shapes = []
     for (const e of entities) {
       shapes.push(...extractPreviewShapesFromEntity(e))
@@ -784,22 +1081,25 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
 
   drawLine(start: Point2D, end: Point2D, layer = '0'): string {
     const { db, meta } = this.requireActiveDoc()
+    const space = this.getActiveEditSpace(db, meta)
     const entity = createLineEntity(start, end, layer)
-    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw LINE'))
+    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw LINE', space))
     return entity.objectId
   }
 
   drawPolyline(points: Point2D[], closed = false, layer = '0'): string {
     const { db, meta } = this.requireActiveDoc()
+    const space = this.getActiveEditSpace(db, meta)
     const entity = createPolylineEntity(points, closed, layer)
-    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw POLYLINE'))
+    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw POLYLINE', space))
     return entity.objectId
   }
 
   drawCircle(center: Point2D, radius: number, layer = '0'): string {
     const { db, meta } = this.requireActiveDoc()
+    const space = this.getActiveEditSpace(db, meta)
     const entity = createCircleEntity(center, radius, layer)
-    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw CIRCLE'))
+    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw CIRCLE', space))
     return entity.objectId
   }
 
@@ -811,35 +1111,52 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
     layer = '0'
   ): string {
     const { db, meta } = this.requireActiveDoc()
+    const space = this.getActiveEditSpace(db, meta)
     const entity = createArcEntity(center, radius, startAngleRad, endAngleRad, layer)
-    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw ARC'))
+    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw ARC', space))
     return entity.objectId
   }
 
   drawRectangle(p1: Point2D, p2: Point2D, layer = '0'): string {
     const { db, meta } = this.requireActiveDoc()
+    const space = this.getActiveEditSpace(db, meta)
     const entity = createRectangleEntity(p1, p2, layer)
-    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw RECTANGLE'))
+    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw RECTANGLE', space))
+    return entity.objectId
+  }
+
+  drawXline(basePoint: Point2D, orientation: 'H' | 'V', layer = '0'): string {
+    const { db, meta } = this.requireActiveDoc()
+    const space = this.getActiveEditSpace(db, meta)
+    const entity = createXlineEntity(basePoint, orientation, layer)
+    this.commitCommand(
+      meta,
+      makeAppendEntityCommand(db, entity, `Draw XLINE (${orientation})`, space)
+    )
+    this.syncEntityAddToView([entity])
     return entity.objectId
   }
 
   drawText(position: Point2D, text: string, height: number, layer = '0'): string {
     const { db, meta } = this.requireActiveDoc()
+    const space = this.getActiveEditSpace(db, meta)
     const entity = createTextEntity(position, text, height, layer)
-    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw TEXT'))
+    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw TEXT', space))
     return entity.objectId
   }
 
   drawMText(position: Point2D, text: string, height: number, width = 1200, layer = '0'): string {
     const { db, meta } = this.requireActiveDoc()
+    const space = this.getActiveEditSpace(db, meta)
     const entity = createMTextEntity(position, text, height, width, layer)
-    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw MTEXT'))
+    this.commitCommand(meta, makeAppendEntityCommand(db, entity, 'Draw MTEXT', space))
     return entity.objectId
   }
 
   moveEntities(ids: string[], dx: number, dy: number): number {
     const { db, meta } = this.requireActiveDoc()
-    const entities = findEntitiesByIds(db, ids)
+    const space = this.getActiveEditSpace(db, meta)
+    const entities = findEntitiesByIds(db, ids, space)
     if (entities.length === 0) return 0
     const matrix = buildTranslateMatrix(dx, dy)
     this.commitCommand(meta, makeTransformEntitiesCommand(db, entities, matrix, `Move ${entities.length} object(s)`))
@@ -850,18 +1167,20 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
 
   copyEntities(ids: string[], dx: number, dy: number): number {
     const { db, meta } = this.requireActiveDoc()
-    const entities = findEntitiesByIds(db, ids)
+    const space = this.getActiveEditSpace(db, meta)
+    const entities = findEntitiesByIds(db, ids, space)
     if (entities.length === 0) return 0
     const matrix = buildTranslateMatrix(dx, dy)
     const copies = entities.map((e) => e.getTransformedCopy(matrix))
-    this.commitCommand(meta, makeCopyEntitiesCommand(db, copies, `Copy ${copies.length} object(s)`))
+    this.commitCommand(meta, makeCopyEntitiesCommand(db, copies, `Copy ${copies.length} object(s)`, space))
     this.syncEntityAddToView(copies)
     return copies.length
   }
 
   rotateEntities(ids: string[], center: Point2D, angleDeg: number): number {
     const { db, meta } = this.requireActiveDoc()
-    const entities = findEntitiesByIds(db, ids)
+    const space = this.getActiveEditSpace(db, meta)
+    const entities = findEntitiesByIds(db, ids, space)
     if (entities.length === 0) return 0
     const matrix = buildRotateAboutMatrix(center, angleDeg)
     this.commitCommand(meta, makeTransformEntitiesCommand(db, entities, matrix, `Rotate ${entities.length} object(s)`))
@@ -872,11 +1191,12 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
 
   mirrorEntities(ids: string[], p1: Point2D, p2: Point2D): number {
     const { db, meta } = this.requireActiveDoc()
-    const entities = findEntitiesByIds(db, ids)
+    const space = this.getActiveEditSpace(db, meta)
+    const entities = findEntitiesByIds(db, ids, space)
     const matrix = buildMirrorMatrix(p1, p2)
     if (entities.length === 0 || !matrix) return 0
     const copies = entities.map((e) => e.getTransformedCopy(matrix))
-    this.commitCommand(meta, makeCopyEntitiesCommand(db, copies, `Mirror ${copies.length} object(s)`))
+    this.commitCommand(meta, makeCopyEntitiesCommand(db, copies, `Mirror ${copies.length} object(s)`, space))
     this.syncEntityAddToView(copies)
     return copies.length
   }
@@ -884,7 +1204,8 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
   scaleEntities(ids: string[], base: Point2D, factor: number): number {
     if (!Number.isFinite(factor) || factor <= 1e-6) return 0
     const { db, meta } = this.requireActiveDoc()
-    const entities = findEntitiesByIds(db, ids)
+    const space = this.getActiveEditSpace(db, meta)
+    const entities = findEntitiesByIds(db, ids, space)
     if (entities.length === 0) return 0
     const matrix = buildScaleAboutMatrix(base, factor)
     this.commitCommand(meta, makeTransformEntitiesCommand(db, entities, matrix, `Scale ${entities.length} object(s)`))
@@ -895,18 +1216,20 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
 
   offsetEntity(id: string, sidePoint: Point2D, distance: number): string | null {
     const { db, meta } = this.requireActiveDoc()
-    const src = findEntityById(db, id)
+    const space = this.getActiveEditSpace(db, meta)
+    const src = findEntityById(db, id, space)
     if (!src) return null
     const off = createOffsetEntity(src, sidePoint, distance)
     if (!off) return null
-    this.commitCommand(meta, makeAppendEntityCommand(db, off, 'Offset entity'))
+    this.commitCommand(meta, makeAppendEntityCommand(db, off, 'Offset entity', space))
     this.syncEntityAddToView([off])
     return off.objectId
   }
 
   trimLineAt(id: string, pickPoint: Point2D): boolean {
     const { db, meta } = this.requireActiveDoc()
-    const entity = findEntityById(db, id)
+    const space = this.getActiveEditSpace(db, meta)
+    const entity = findEntityById(db, id, space)
     if (!(entity instanceof AcDbLine)) return false
     const cmd = makeTrimLineCommand(db, entity, pickPoint)
     if (!cmd) return false
@@ -917,7 +1240,8 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
 
   extendLineAt(id: string, pickPoint: Point2D): boolean {
     const { db, meta } = this.requireActiveDoc()
-    const entity = findEntityById(db, id)
+    const space = this.getActiveEditSpace(db, meta)
+    const entity = findEntityById(db, id, space)
     if (!(entity instanceof AcDbLine)) return false
     const cmd = makeExtendLineCommand(db, entity, pickPoint)
     if (!cmd) return false
@@ -926,11 +1250,192 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
     return true
   }
 
+  filletLines(
+    idA: string,
+    pickA: Point2D,
+    idB: string,
+    pickB: Point2D,
+    radius: number
+  ): { ok: boolean; reason?: string } {
+    const { db, meta } = this.requireActiveDoc()
+    if (idA === idB) {
+      return { ok: false, reason: 'Select two different LINE entities to fillet.' }
+    }
+    const space = this.getActiveEditSpace(db, meta)
+    const lineA = findEntityById(db, idA, space)
+    const lineB = findEntityById(db, idB, space)
+    if (!(lineA instanceof AcDbLine) || !(lineB instanceof AcDbLine)) {
+      return { ok: false, reason: 'FILLET currently supports straight LINE entities.' }
+    }
+    const res = makeFilletLinesCommand(db, lineA, pickA, lineB, pickB, radius, space)
+    if (!res.ok || !res.command) {
+      return { ok: false, reason: res.reason }
+    }
+    this.commitCommand(meta, res.command)
+    this.syncEntityUpdateToView([lineA, lineB])
+    if (res.createdArc) {
+      this.syncEntityAddToView([res.createdArc])
+    }
+    return { ok: true }
+  }
+
+  getStretchPreviewShapes(box: BoundingBox2D): PreviewShape[] {
+    const db = this.getActiveDatabase()
+    if (!db) return []
+    const space = this.getActiveEditSpace(db, this.getActiveMeta())
+    return collectStretchPreviewShapes(db, box, space)
+  }
+
+  stretchByCrossingWindow(box: BoundingBox2D, dx: number, dy: number): number {
+    const { db, meta } = this.requireActiveDoc()
+    if (Math.hypot(dx, dy) < 1e-6) return 0
+    const space = this.getActiveEditSpace(db, meta)
+    const { command, affectedEntities, count } = makeStretchCommand(db, box, dx, dy, space)
+    if (count === 0) return 0
+    this.commitCommand(meta, command)
+    this.syncEntityUpdateToView(affectedEntities)
+    this.regenActiveDatabase()
+    this.callbacks.onSelectionChange?.(this.getSelection())
+    return count
+  }
+
+  matchEntityProperties(sourceId: string, targetId: string): boolean {
+    if (sourceId === targetId) return false
+    const { db, meta } = this.requireActiveDoc()
+    const space = this.getActiveEditSpace(db, meta)
+    const source = findEntityById(db, sourceId, space)
+    const target = findEntityById(db, targetId, space)
+    if (!source || !target) return false
+    this.commitCommand(meta, makeMatchPropertiesCommand(db, source, target))
+    this.syncEntityUpdateToView([target])
+    this.regenActiveDatabase()
+    return true
+  }
+
+  drawArrow(tailPoint: Point2D, headPoint: Point2D, arrowSize?: number, layer = '0'): string {
+    const { db, meta } = this.requireActiveDoc()
+    ensureDimArrowResources(db)
+    const space = this.getActiveEditSpace(db, meta)
+    const arrow = createArrowEntity(tailPoint, headPoint, arrowSize, layer)
+    this.commitCommand(meta, makeAppendEntityCommand(db, arrow, 'Draw ARROW', space))
+    this.syncEntityUpdateToView([arrow])
+    return arrow.objectId
+  }
+
+  drawHatchFromEntity(entityId: string, options: HatchOptions): string | null {
+    const { db, meta } = this.requireActiveDoc()
+    const space = this.getActiveEditSpace(db, meta)
+    const entity = findEntityById(db, entityId, space)
+    if (!entity) return null
+    const hatch = createHatchFromEntity(entity, options)
+    if (!hatch) return null
+    this.commitCommand(meta, makeAppendEntityCommand(db, hatch, `Hatch (${options.patternName})`, space))
+    this.syncEntityUpdateToView([hatch])
+    return hatch.objectId
+  }
+
+  drawHatchFromPoints(points: Point2D[], options: HatchOptions): string | null {
+    const { db, meta } = this.requireActiveDoc()
+    const space = this.getActiveEditSpace(db, meta)
+    const hatch = createHatchFromPoints(points, options)
+    if (!hatch) return null
+    this.commitCommand(meta, makeAppendEntityCommand(db, hatch, `Hatch (${options.patternName})`, space))
+    this.syncEntityUpdateToView([hatch])
+    return hatch.objectId
+  }
+
+  drawMLeader(
+    arrowPoint: Point2D,
+    landingPoint: Point2D,
+    text: string,
+    textHeight?: number,
+    layer = '0'
+  ): string {
+    const { db, meta } = this.requireActiveDoc()
+    ensureDimArrowResources(db)
+    const space = this.getActiveEditSpace(db, meta)
+    const ml = createMLeaderEntity(arrowPoint, landingPoint, text, textHeight, layer)
+    this.commitCommand(meta, makeAppendEntityCommand(db, ml, 'Create MultiLeader', space))
+    this.syncEntityUpdateToView([ml])
+    return ml.objectId
+  }
+
+  drawLinearDimension(
+    p1: Point2D,
+    p2: Point2D,
+    dimLinePoint: Point2D,
+    orientation: 'auto' | 'H' | 'V' = 'auto',
+    layer = '0'
+  ): string {
+    const { db, meta } = this.requireActiveDoc()
+    ensureDimArrowResources(db)
+    const space = this.getActiveEditSpace(db, meta)
+    const dim = createLinearDimensionEntity(db, p1, p2, dimLinePoint, orientation, layer)
+    this.commitCommand(meta, makeAppendDimensionCommand(db, dim, 'Linear Dimension', space))
+    // Use updateEntity (NOT addEntity): entityAppended ran before recomputeDimBlock(),
+    // so updateEntity releases the empty convert claim and re-converts WITH the *D block!
+    this.syncEntityUpdateToView([dim])
+    return dim.objectId
+  }
+
+  drawAlignedDimension(p1: Point2D, p2: Point2D, dimLinePoint: Point2D, layer = '0'): string {
+    const { db, meta } = this.requireActiveDoc()
+    ensureDimArrowResources(db)
+    const space = this.getActiveEditSpace(db, meta)
+    const dim = createAlignedDimensionEntity(db, p1, p2, dimLinePoint, layer)
+    this.commitCommand(meta, makeAppendDimensionCommand(db, dim, 'Aligned Dimension', space))
+    this.syncEntityUpdateToView([dim])
+    return dim.objectId
+  }
+
+  drawAngularDimension(
+    center: Point2D,
+    p1: Point2D,
+    p2: Point2D,
+    arcPoint: Point2D,
+    layer = '0'
+  ): string {
+    const { db, meta } = this.requireActiveDoc()
+    ensureDimArrowResources(db)
+    const space = this.getActiveEditSpace(db, meta)
+    const dim = createAngularDimensionEntity(db, center, p1, p2, arcPoint, layer)
+    this.commitCommand(meta, makeAppendDimensionCommand(db, dim, 'Angular Dimension', space))
+    this.syncEntityUpdateToView([dim])
+    return dim.objectId
+  }
+
+  drawRadialDimension(entityId: string, pickPoint: Point2D, layer = '0'): string | null {
+    const { db, meta } = this.requireActiveDoc()
+    ensureDimArrowResources(db)
+    const space = this.getActiveEditSpace(db, meta)
+    const entity = findEntityById(db, entityId, space)
+    if (!entity) return null
+    const dim = createRadialDimensionEntity(db, entity, pickPoint, layer)
+    if (!dim) return null
+    this.commitCommand(meta, makeAppendDimensionCommand(db, dim, 'Radius Dimension', space))
+    this.syncEntityUpdateToView([dim])
+    return dim.objectId
+  }
+
+  drawDiametricDimension(entityId: string, pickPoint: Point2D, layer = '0'): string | null {
+    const { db, meta } = this.requireActiveDoc()
+    ensureDimArrowResources(db)
+    const space = this.getActiveEditSpace(db, meta)
+    const entity = findEntityById(db, entityId, space)
+    if (!entity) return null
+    const dim = createDiametricDimensionEntity(db, entity, pickPoint, layer)
+    if (!dim) return null
+    this.commitCommand(meta, makeAppendDimensionCommand(db, dim, 'Diameter Dimension', space))
+    this.syncEntityUpdateToView([dim])
+    return dim.objectId
+  }
+
   deleteEntities(ids: string[]): number {
     const { db, meta } = this.requireActiveDoc()
-    const entities = findEntitiesByIds(db, ids)
+    const space = this.getActiveEditSpace(db, meta)
+    const entities = findEntitiesByIds(db, ids, space)
     if (entities.length === 0) return 0
-    this.commitCommand(meta, makeEraseEntitiesCommand(db, entities))
+    this.commitCommand(meta, makeEraseEntitiesCommand(db, entities, undefined, space))
     this.syncEntityRemoveFromView(entities)
     this.clearSelection()
     return entities.length
@@ -1123,27 +1628,33 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
     const view = this.docManager?.curView
     const el = this.containerEl
     if (!view || !el) return
-    const w = el.clientWidth || 800
-    const h = el.clientHeight || 600
+    const w = view.width || el.clientWidth || 800
+    const h = view.height || el.clientHeight || 600
     try {
       const p1 = view.screenToWorld({ x: 0, y: 0 })
       const p2 = view.screenToWorld({ x: w, y: h })
-      const cx = (p1.x + p2.x) / 2
-      const cy = (p1.y + p2.y) / 2
-      const halfW = (Math.abs(p2.x - p1.x) / 2) * factor
-      const halfH = (Math.abs(p2.y - p1.y) / 2) * factor
-      if (halfW > 0 && halfH > 0) {
-        view.zoomTo(new AcGeBox2d({ x: cx - halfW, y: cy - halfH }, { x: cx + halfW, y: cy + halfH }), 0)
-      }
+      const anchor = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 }
+      const next = computeZoomedViewBox(p1, p2, anchor, factor)
+      if (!next) return
+      const box = new AcGeBox2d()
+        .expandByPoint({ x: next.minX, y: next.minY })
+        .expandByPoint({ x: next.maxX, y: next.maxY })
+      view.zoomTo(box, ZOOM_TO_EXACT_MARGIN)
     } catch {
       // ignore if camera not initialized yet
     }
   }
 
   private bindViewListeners(): void {
-    if (this.listenersBound) return
     const view = this.docManager?.curView
     if (!view) return
+
+    // Always keep native click-selection radius synchronized with our 20px visual pickbox.
+    view.selectionBoxSize = 10
+
+    if (this.listenersBound) return
+
+    this.containerEl?.addEventListener('pointerdown', this.onContainerPointerDownCapture, true)
 
     view.events.mouseMove.addEventListener((args) => {
       this.callbacks.onCursorMove?.({ x: args.x, y: args.y })
