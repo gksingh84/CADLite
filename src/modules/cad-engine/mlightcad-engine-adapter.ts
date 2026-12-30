@@ -63,6 +63,7 @@ import {
   buildRotateAboutMatrix,
   buildScaleAboutMatrix,
   buildTranslateMatrix,
+  collectDirectStretchPreviewShapes,
   collectStretchPreviewShapes,
   createAlignedDimensionEntity,
   createAngularDimensionEntity,
@@ -88,15 +89,18 @@ import {
   findEntitiesByIds,
   findEntityById,
   getEntityEditableFields,
+  isArrowOrLeaderEntity,
   listUserBlocks,
   makeAppendDimensionCommand,
   makeAppendEntityCommand,
   makeCopyEntitiesCommand,
+  makeDirectStretchCommand,
   makeEraseEntitiesCommand,
   makeExtendLineCommand,
   makeFilletLinesCommand,
   makeMatchPropertiesCommand,
   makePropertyEditCommand,
+  makeScaleArrowsAndLeadersCommand,
   makeStretchCommand,
   makeTransformEntitiesCommand,
   makeTrimLineCommand,
@@ -1299,6 +1303,26 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
     return count
   }
 
+  getDirectStretchPreviewShapes(ids: string[], grabPoint: Point2D, dx: number, dy: number): PreviewShape[] {
+    const db = this.getActiveDatabase()
+    if (!db || ids.length === 0) return []
+    const space = this.getActiveEditSpace(db, this.getActiveMeta())
+    return collectDirectStretchPreviewShapes(db, ids, grabPoint, dx, dy, space)
+  }
+
+  directStretchEntities(ids: string[], grabPoint: Point2D, dx: number, dy: number): number {
+    const { db, meta } = this.requireActiveDoc()
+    if (ids.length === 0 || Math.hypot(dx, dy) < 1e-6) return 0
+    const space = this.getActiveEditSpace(db, meta)
+    const { command, affectedEntities, count } = makeDirectStretchCommand(db, ids, grabPoint, dx, dy, space)
+    if (count === 0) return 0
+    this.commitCommand(meta, command)
+    this.syncEntityUpdateToView(affectedEntities)
+    this.regenActiveDatabase()
+    this.callbacks.onSelectionChange?.(this.getSelection())
+    return count
+  }
+
   matchEntityProperties(sourceId: string, targetId: string): boolean {
     if (sourceId === targetId) return false
     const { db, meta } = this.requireActiveDoc()
@@ -1310,6 +1334,31 @@ export class MLightCadEngineAdapter implements CadEngineAdapter {
     this.syncEntityUpdateToView([target])
     this.regenActiveDatabase()
     return true
+  }
+
+  scaleArrowsAndLeaders(scope: 'selected' | 'all', factor: number): number {
+    const { db, meta } = this.requireActiveDoc()
+    if (!Number.isFinite(factor) || factor <= 1e-4) return 0
+    const space = this.getActiveEditSpace(db, meta)
+    const targets: AcDbEntity[] = []
+    if (scope === 'selected') {
+      const selectedIds = this.getSelection().map((s) => s.objectId)
+      for (const e of findEntitiesByIds(db, selectedIds, space)) {
+        if (isArrowOrLeaderEntity(e)) targets.push(e)
+      }
+    } else {
+      for (const e of space.newIterator()) {
+        if (isArrowOrLeaderEntity(e)) targets.push(e)
+      }
+    }
+    if (targets.length === 0) return 0
+    const { command, affectedEntities, count } = makeScaleArrowsAndLeadersCommand(db, targets, factor)
+    if (count === 0) return 0
+    this.commitCommand(meta, command)
+    this.syncEntityUpdateToView(affectedEntities)
+    this.regenActiveDatabase()
+    this.callbacks.onSelectionChange?.(this.getSelection())
+    return count
   }
 
   drawArrow(tailPoint: Point2D, headPoint: Point2D, arrowSize?: number, layer = '0'): string {

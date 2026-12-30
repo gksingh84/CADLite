@@ -11,11 +11,13 @@ import {
   AcDbDimStyleTableRecord,
   AcDbHatch,
   AcDbHatchPatternType,
+  AcDbLeader,
   AcDbLine,
   AcDbLinetypeTableRecord,
   AcDbMLeader,
   AcDbMLeaderContentType,
   AcDbMLeaderLineType,
+  AcDbMLeaderPropertyOverrideFlag,
   AcDbMText,
   AcDbPolyline,
   AcDbRadialDimension,
@@ -633,12 +635,20 @@ export function getEntityEditableFields(entity: AcDbEntity): EntityEditableField
     fields.dimTextHeight = Number(eff.dimTextHeight.toFixed(4))
     fields.dimScale = Number(eff.dimScale.toFixed(4))
     fields.dimTextOverride = entity.dimensionText ?? ''
+  } else if (entity instanceof AcDbLeader) {
+    const eff = getEffectiveLeaderScales(entity)
+    fields.arrowSize = Number(eff.arrowSize.toFixed(4))
+    fields.dimScale = Number(eff.dimScale.toFixed(4))
+    fields.dimTextHeight = Number(eff.dimTextHeight.toFixed(4))
   } else if (entity instanceof AcDbMLeader) {
     fields.isArrowOnly = entity.contentType === AcDbMLeaderContentType.NoneContent
     fields.textContent = entity.contents || ''
     fields.textHeight = Number((entity.textHeight || 0).toFixed(4))
     fields.textStyle = entity.textStyleName || 'Standard'
     fields.arrowSize = Number((entity.arrowheadSize ?? (entity.textHeight * 0.85 || 2.5)).toFixed(4))
+    if (!fields.isArrowOnly) {
+      fields.doglegLength = Number((entity.doglegLength || 0).toFixed(4))
+    }
   } else if (entity instanceof AcDbHatch) {
     fields.hatchPattern = entity.isSolidFill ? 'SOLID' : (entity.patternName || 'ANSI31')
     fields.hatchScale = Number((entity.patternScale || 1).toFixed(4))
@@ -755,6 +765,88 @@ function setDimensionStyleOverrideValues(
   acdbWriteDimStyleOverrides(dim, existing)
 }
 
+function getEffectiveLeaderScales(leader: AcDbLeader): {
+  dimScale: number
+  arrowSize: number
+  dimTextHeight: number
+} {
+  const overrides = acdbReadDimStyleOverrides(leader)
+  const findNum = (code: number): number | undefined => {
+    const hit = overrides.find((o) => o.code === code)
+    return typeof hit?.value === 'number' && Number.isFinite(hit.value) ? hit.value : undefined
+  }
+  const db = (leader as unknown as { database?: AcDbDatabase }).database
+  const styleName = leader.dimensionStyle?.trim()
+  const style = db && styleName ? db.tables.dimStyleTable.getAt(styleName) : undefined
+  return {
+    dimScale: findNum(DIMSTYLE_CODE_DIMSCALE) ?? style?.dimscale ?? 1,
+    arrowSize: findNum(DIMSTYLE_CODE_DIMASZ) ?? style?.dimasz ?? 2.5,
+    dimTextHeight: findNum(DIMSTYLE_CODE_DIMTXT) ?? leader.textHeight ?? style?.dimtxt ?? 2.5
+  }
+}
+
+function setLeaderStyleOverrideValues(
+  leader: AcDbLeader,
+  updates: { dimScale?: number; arrowSize?: number; dimTextHeight?: number }
+): void {
+  const existing = acdbReadDimStyleOverrides(leader).filter(
+    (o) =>
+      !(updates.dimScale !== undefined && o.code === DIMSTYLE_CODE_DIMSCALE) &&
+      !(updates.arrowSize !== undefined && o.code === DIMSTYLE_CODE_DIMASZ) &&
+      !(updates.dimTextHeight !== undefined && o.code === DIMSTYLE_CODE_DIMTXT)
+  )
+  if (updates.dimScale !== undefined && Number.isFinite(updates.dimScale) && updates.dimScale > 1e-4) {
+    existing.push({ code: DIMSTYLE_CODE_DIMSCALE, value: updates.dimScale })
+  }
+  if (updates.arrowSize !== undefined && Number.isFinite(updates.arrowSize) && updates.arrowSize > 1e-4) {
+    existing.push({ code: DIMSTYLE_CODE_DIMASZ, value: updates.arrowSize })
+  }
+  if (
+    updates.dimTextHeight !== undefined &&
+    Number.isFinite(updates.dimTextHeight) &&
+    updates.dimTextHeight > 1e-4
+  ) {
+    existing.push({ code: DIMSTYLE_CODE_DIMTXT, value: updates.dimTextHeight })
+    leader.textHeight = updates.dimTextHeight
+  }
+  acdbWriteDimStyleOverrides(leader, existing)
+  ;(leader as unknown as { onXDataChanged?: () => void }).onXDataChanged?.()
+}
+
+function applyMLeaderDoglegLength(entity: AcDbMLeader, newLen: number): void {
+  if (!Number.isFinite(newLen) || newLen < 0) return
+  const oldLen = entity.doglegLength || 0
+  const delta = newLen - oldLen
+  entity.doglegLength = newLen
+  entity.propertyOverrideFlag =
+    (entity.propertyOverrideFlag ?? 0) | AcDbMLeaderPropertyOverrideFlag.DoglegLength
+  const leaderCount = entity.numberOfLeaders ?? entity.leaders?.length ?? 0
+  for (let i = 0; i < leaderCount; i++) {
+    try {
+      entity.setDoglegLength(i, newLen)
+    } catch {
+      // ignore invalid leader index
+    }
+  }
+  if (entity.contentType === AcDbMLeaderContentType.MTextContent && entity.textLocation && Math.abs(delta) > 1e-6) {
+    const dir = entity.doglegVector ?? { x: 1, y: 0, z: 0 }
+    const norm = Math.hypot(dir.x, dir.y) || 1
+    entity.textLocation = {
+      x: entity.textLocation.x + (dir.x / norm) * delta,
+      y: entity.textLocation.y + (dir.y / norm) * delta,
+      z: entity.textLocation.z
+    }
+  }
+}
+
+export function isArrowOrLeaderEntity(entity: AcDbEntity): boolean {
+  return (
+    entity instanceof AcDbMLeader ||
+    entity instanceof AcDbLeader ||
+    entity instanceof AcDbDimension
+  )
+}
+
 export function makePropertyEditCommand(
   db: AcDbDatabase,
   entity: AcDbEntity,
@@ -853,6 +945,18 @@ export function makePropertyEditCommand(
         entity.dimensionText = vals.dimTextOverride.trim() ? vals.dimTextOverride : null
       }
       finalizeDimensionAfterAppend(entity)
+    } else if (entity instanceof AcDbLeader) {
+      if (
+        vals.arrowSize !== undefined ||
+        vals.dimTextHeight !== undefined ||
+        vals.dimScale !== undefined
+      ) {
+        setLeaderStyleOverrideValues(entity, {
+          arrowSize: vals.arrowSize,
+          dimTextHeight: vals.dimTextHeight,
+          dimScale: vals.dimScale
+        })
+      }
     } else if (entity instanceof AcDbMLeader) {
       if (vals.textContent !== undefined) entity.contents = vals.textContent
       if (vals.textHeight !== undefined && vals.textHeight > 1e-3) entity.textHeight = vals.textHeight
@@ -860,6 +964,9 @@ export function makePropertyEditCommand(
         entity.textStyleName = ensureTextStyleExists(db, vals.textStyle)
       }
       if (vals.arrowSize !== undefined && vals.arrowSize > 1e-3) entity.arrowheadSize = vals.arrowSize
+      if (vals.doglegLength !== undefined && vals.doglegLength >= 0) {
+        applyMLeaderDoglegLength(entity, vals.doglegLength)
+      }
     } else if (entity instanceof AcDbHatch) {
       if (vals.hatchPattern !== undefined && vals.hatchPattern.trim()) {
         const pat = vals.hatchPattern.trim().toUpperCase()
@@ -1915,6 +2022,437 @@ export function makeStretchCommand(
     count: actions.length,
     command: {
       label: `Stretch ${actions.length} object(s)`,
+      execute() {
+        for (const a of actions) a.apply()
+      },
+      undo() {
+        for (const a of actions) a.revert()
+      }
+    }
+  }
+}
+
+/**
+ * Picks which vertex indices of a closed polygon/hatch loop should move when a user
+ * grabs near `grabPoint` and drags directly:
+ * - Near a corner => moves that corner vertex.
+ * - Near an edge => moves BOTH endpoints of that edge (clean rectangle/hatch stretch!).
+ * - Far from any edge (dead center) => moves all vertices together.
+ */
+export function selectDirectStretchVertexIndices(points: Point2D[], grabPoint: Point2D): number[] {
+  const n = points.length
+  if (n === 0) return []
+  if (n === 1) return [0]
+
+  let minX = Infinity
+  let maxX = -Infinity
+  let minY = Infinity
+  let maxY = -Infinity
+  for (const p of points) {
+    if (p.x < minX) minX = p.x
+    if (p.x > maxX) maxX = p.x
+    if (p.y < minY) minY = p.y
+    if (p.y > maxY) maxY = p.y
+  }
+  const span = Math.max(1, Math.hypot(maxX - minX, maxY - minY))
+  const edgeTol = span * 0.25
+  const cornerTol = span * 0.14
+
+  // 1) Nearest corner
+  let bestCornerIdx = 0
+  let bestCornerDist = Infinity
+  for (let i = 0; i < n; i++) {
+    const d = Math.hypot(grabPoint.x - points[i].x, grabPoint.y - points[i].y)
+    if (d < bestCornerDist) {
+      bestCornerDist = d
+      bestCornerIdx = i
+    }
+  }
+
+  // 2) Nearest edge (segment i -> (i+1)%n)
+  let bestEdgeIdx = 0
+  let bestEdgeDist = Infinity
+  let bestEdgeLen = span
+  for (let i = 0; i < n; i++) {
+    const a = points[i]
+    const b = points[(i + 1) % n]
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const lenSq = dx * dx + dy * dy
+    const t = lenSq > 1e-10 ? Math.max(0, Math.min(1, ((grabPoint.x - a.x) * dx + (grabPoint.y - a.y) * dy) / lenSq)) : 0
+    const px = a.x + t * dx
+    const py = a.y + t * dy
+    const d = Math.hypot(grabPoint.x - px, grabPoint.y - py)
+    if (d < bestEdgeDist) {
+      bestEdgeDist = d
+      bestEdgeIdx = i
+      bestEdgeLen = Math.sqrt(lenSq)
+    }
+  }
+
+  // If user grabbed closer to the center than to any edge, move the whole shape cleanly.
+  const cx = (minX + maxX) / 2
+  const cy = (minY + maxY) / 2
+  const centerDist = Math.hypot(grabPoint.x - cx, grabPoint.y - cy)
+  if (centerDist < bestEdgeDist) {
+    return points.map((_, idx) => idx)
+  }
+
+  const effectiveCornerTol = Math.min(cornerTol, Math.max(1e-3, bestEdgeLen * 0.28))
+
+  // If user grabbed right on a corner, stretch that corner
+  if (bestCornerDist <= effectiveCornerTol) {
+    return [bestCornerIdx]
+  }
+  // If user grabbed clearly near an edge (including the middle of a short edge), stretch the whole edge!
+  if (bestEdgeDist <= edgeTol || bestEdgeDist <= centerDist) {
+    return [bestEdgeIdx, (bestEdgeIdx + 1) % n]
+  }
+  return points.map((_, idx) => idx)
+}
+
+function vertexMatchesSelectedSet(pt: Point2D, selectedVerts: Point2D[]): boolean {
+  return selectedVerts.some((sv) => Math.hypot(pt.x - sv.x, pt.y - sv.y) < 1e-4)
+}
+
+function stretchHatchLoopsDirect(
+  loops: readonly AcGeLoop2dType[],
+  grabPoint: Point2D,
+  dx: number,
+  dy: number
+): { loops: AcGeLoop2dType[]; changed: boolean } {
+  const nextLoops: AcGeLoop2dType[] = []
+  let changed = false
+
+  for (const loop of loops) {
+    if (loop instanceof AcGePolyline2d) {
+      const pts = loop.vertices.map((v) => ({ x: v.x, y: v.y }))
+      const idxs = new Set(selectDirectStretchVertexIndices(pts, grabPoint))
+      if (idxs.size > 0) changed = true
+      const clonedVerts = loop.vertices.map((v, i) => ({
+        x: idxs.has(i) ? v.x + dx : v.x,
+        y: idxs.has(i) ? v.y + dy : v.y,
+        bulge: v.bulge
+      }))
+      nextLoops.push(new AcGePolyline2d(clonedVerts, loop.closed))
+    } else if (loop instanceof AcGeLoop2d) {
+      const pts: Point2D[] = []
+      for (const curve of loop.curves) {
+        if (curve instanceof AcGeLine2d) pts.push({ x: curve.startPoint.x, y: curve.startPoint.y })
+      }
+      const idxs = selectDirectStretchVertexIndices(pts, grabPoint)
+      const selectedVerts = idxs.map((i) => pts[i])
+      if (selectedVerts.length > 0) changed = true
+      const nextLoop = new AcGeLoop2d()
+      for (const curve of loop.curves) {
+        if (curve instanceof AcGeLine2d) {
+          const s = curve.startPoint
+          const e = curve.endPoint
+          const ms = vertexMatchesSelectedSet(s, selectedVerts)
+          const me = vertexMatchesSelectedSet(e, selectedVerts)
+          nextLoop.add(
+            new AcGeLine2d(
+              new AcGePoint2d(ms ? s.x + dx : s.x, ms ? s.y + dy : s.y),
+              new AcGePoint2d(me ? e.x + dx : e.x, me ? e.y + dy : e.y)
+            )
+          )
+        } else {
+          const clone =
+            typeof (curve as { clone?: () => typeof curve }).clone === 'function'
+              ? (curve as { clone: () => typeof curve }).clone()
+              : curve
+          nextLoop.add(clone)
+        }
+      }
+      nextLoops.push(nextLoop)
+    } else {
+      nextLoops.push(loop)
+    }
+  }
+  return { loops: nextLoops, changed }
+}
+
+/**
+ * Generates live stretched outlines while the user drags directly in simplified `STRETCH` mode.
+ */
+export function collectDirectStretchPreviewShapes(
+  db: AcDbDatabase,
+  ids: string[],
+  grabPoint: Point2D,
+  dx: number,
+  dy: number,
+  space?: AcDbBlockTableRecord
+): PreviewShape[] {
+  const entities = findEntitiesByIds(db, ids, space)
+  const shapes: PreviewShape[] = []
+
+  for (const entity of entities) {
+    if (entity instanceof AcDbLine) {
+      const ds = Math.hypot(grabPoint.x - entity.startPoint.x, grabPoint.y - entity.startPoint.y)
+      const de = Math.hypot(grabPoint.x - entity.endPoint.x, grabPoint.y - entity.endPoint.y)
+      const len = Math.max(1e-6, Math.hypot(entity.endPoint.x - entity.startPoint.x, entity.endPoint.y - entity.startPoint.y))
+      const moveBoth = Math.abs(ds - de) < len * 0.15
+      const ms = moveBoth || ds <= de
+      const me = moveBoth || de < ds
+      shapes.push({
+        kind: 'line',
+        points: [
+          { x: entity.startPoint.x + (ms ? dx : 0), y: entity.startPoint.y + (ms ? dy : 0) },
+          { x: entity.endPoint.x + (me ? dx : 0), y: entity.endPoint.y + (me ? dy : 0) }
+        ],
+        dashed: false,
+        color: '#22c55e'
+      })
+    } else if (entity instanceof AcDbPolyline) {
+      const pts: Point2D[] = []
+      for (let i = 0; i < entity.numberOfVertices; i++) {
+        const p = entity.getPoint2dAt(i)
+        pts.push({ x: p.x, y: p.y })
+      }
+      const idxs = new Set(selectDirectStretchVertexIndices(pts, grabPoint))
+      shapes.push({
+        kind: 'polyline',
+        points: pts.map((p, i) => ({ x: p.x + (idxs.has(i) ? dx : 0), y: p.y + (idxs.has(i) ? dy : 0) })),
+        closed: entity.closed,
+        dashed: false,
+        color: '#22c55e'
+      })
+    } else if (entity instanceof AcDbHatch) {
+      const stretched = stretchHatchLoopsDirect(entity.loops, grabPoint, dx, dy)
+      for (const pts of extractHatchLoopPolylines(stretched.loops)) {
+        shapes.push({ kind: 'polyline', points: pts, closed: true, dashed: false, color: '#22c55e' })
+      }
+    } else {
+      for (const s of extractPreviewShapesFromEntity(entity)) {
+        shapes.push({
+          ...s,
+          points: s.points?.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+          center: s.center ? { x: s.center.x + dx, y: s.center.y + dy } : undefined,
+          dashed: false,
+          color: '#22c55e'
+        })
+      }
+    }
+  }
+  return shapes
+}
+
+/**
+ * Simplified direct drag-stretch: stretches the grabbed corner/edge/endpoint of every
+ * selected entity (including `AcDbHatch` boundaries!) by `(dx, dy)` in one atomic Undo/Redo.
+ */
+export function makeDirectStretchCommand(
+  db: AcDbDatabase,
+  ids: string[],
+  grabPoint: Point2D,
+  dx: number,
+  dy: number,
+  space?: AcDbBlockTableRecord
+): { command: UndoableCommand; affectedEntities: AcDbEntity[]; count: number } {
+  const entities = findEntitiesByIds(db, ids, space)
+  const actions: Array<{ entity: AcDbEntity; apply: () => void; revert: () => void }> = []
+
+  for (const entity of entities) {
+    if (entity instanceof AcDbLine) {
+      const ds = Math.hypot(grabPoint.x - entity.startPoint.x, grabPoint.y - entity.startPoint.y)
+      const de = Math.hypot(grabPoint.x - entity.endPoint.x, grabPoint.y - entity.endPoint.y)
+      const len = Math.max(1e-6, Math.hypot(entity.endPoint.x - entity.startPoint.x, entity.endPoint.y - entity.startPoint.y))
+      const moveBoth = Math.abs(ds - de) < len * 0.15
+      const ms = moveBoth || ds <= de
+      const me = moveBoth || de < ds
+      const oldS = entity.startPoint.clone()
+      const oldE = entity.endPoint.clone()
+      const newS = new AcGePoint3d(oldS.x + (ms ? dx : 0), oldS.y + (ms ? dy : 0), oldS.z)
+      const newE = new AcGePoint3d(oldE.x + (me ? dx : 0), oldE.y + (me ? dy : 0), oldE.z)
+      actions.push({
+        entity,
+        apply() {
+          entity.startPoint = newS.clone()
+          entity.endPoint = newE.clone()
+          notifyModified(db, entity)
+        },
+        revert() {
+          entity.startPoint = oldS.clone()
+          entity.endPoint = oldE.clone()
+          notifyModified(db, entity)
+        }
+      })
+    } else if (entity instanceof AcDbPolyline) {
+      const pts: Point2D[] = []
+      for (let i = 0; i < entity.numberOfVertices; i++) {
+        const p = entity.getPoint2dAt(i)
+        pts.push({ x: p.x, y: p.y })
+      }
+      const indices = selectDirectStretchVertexIndices(pts, grabPoint)
+      if (indices.length === 0) continue
+      const beforePts = indices.map((i) => new AcGePoint2d(pts[i].x, pts[i].y))
+      const afterPts = indices.map((i) => new AcGePoint2d(pts[i].x + dx, pts[i].y + dy))
+      actions.push({
+        entity,
+        apply() {
+          indices.forEach((idx, k) => entity.setPointAt(idx, afterPts[k]))
+          notifyModified(db, entity)
+        },
+        revert() {
+          indices.forEach((idx, k) => entity.setPointAt(idx, beforePts[k]))
+          notifyModified(db, entity)
+        }
+      })
+    } else if (entity instanceof AcDbHatch) {
+      const beforeSnapshot = transformHatchLoops(entity.loops, null, 0, 0).loops
+      const beforeSources = entity.allPathSourceIds.map((list) => [...list])
+      const stretched = stretchHatchLoopsDirect(entity.loops, grabPoint, dx, dy)
+      if (!stretched.changed) continue
+      actions.push({
+        entity,
+        apply() {
+          entity.setLoops(stretched.loops)
+          notifyModified(db, entity)
+        },
+        revert() {
+          entity.setLoops(beforeSnapshot, beforeSources)
+          notifyModified(db, entity)
+        }
+      })
+    } else {
+      // Fallback: move whole entity cleanly (Circle, Arc, Text, MText, Insert, Dimension, MLeader)
+      const forward = buildTranslateMatrix(dx, dy)
+      const inverse = buildTranslateMatrix(-dx, -dy)
+      actions.push({
+        entity,
+        apply() {
+          entity.transformBy(forward)
+          if (entity instanceof AcDbDimension) finalizeDimensionAfterAppend(entity)
+          notifyModified(db, entity)
+        },
+        revert() {
+          entity.transformBy(inverse)
+          if (entity instanceof AcDbDimension) finalizeDimensionAfterAppend(entity)
+          notifyModified(db, entity)
+        }
+      })
+    }
+  }
+
+  return {
+    affectedEntities: actions.map((a) => a.entity),
+    count: actions.length,
+    command: {
+      label: `Stretch ${actions.length} object(s)`,
+      execute() {
+        for (const a of actions) a.apply()
+      },
+      undo() {
+        for (const a of actions) a.revert()
+      }
+    }
+  }
+}
+
+/**
+ * Scales arrow heads, leader landing lengths, and annotation/dimension text heights
+ * across any mix of `AcDbMLeader` (ARROW/MLEADER), classic `AcDbLeader`, and `AcDbDimension`
+ * entities in a single atomic Undo/Redo operation.
+ */
+export function makeScaleArrowsAndLeadersCommand(
+  db: AcDbDatabase,
+  entities: AcDbEntity[],
+  factor: number
+): { command: UndoableCommand; affectedEntities: AcDbEntity[]; count: number } {
+  if (!Number.isFinite(factor) || factor <= 1e-4) {
+    return {
+      command: { label: 'Scale arrows & leaders', execute() {}, undo() {} },
+      affectedEntities: [],
+      count: 0
+    }
+  }
+
+  const actions: Array<{ entity: AcDbEntity; apply: () => void; revert: () => void }> = []
+  const roundSize = (v: number) => Math.max(0.01, Number((v * factor).toFixed(4)))
+
+  for (const entity of entities) {
+    if (entity instanceof AcDbMLeader) {
+      const oldArrow = entity.arrowheadSize ?? (entity.textHeight * 0.85 || 2.5)
+      const isMText = entity.contentType === AcDbMLeaderContentType.MTextContent
+      const oldTextH = isMText ? (entity.textHeight || 2.5) : 0
+      const oldDogleg = isMText ? (entity.doglegLength || 0) : 0
+      const newArrow = roundSize(oldArrow)
+      const newTextH = isMText ? roundSize(oldTextH) : 0
+      const newDogleg = isMText && oldDogleg > 0 ? roundSize(oldDogleg) : 0
+
+      actions.push({
+        entity,
+        apply() {
+          entity.arrowheadSize = newArrow
+          if (isMText) {
+            entity.textHeight = newTextH
+            if (oldDogleg > 0) applyMLeaderDoglegLength(entity, newDogleg)
+          }
+          notifyModified(db, entity)
+        },
+        revert() {
+          entity.arrowheadSize = oldArrow
+          if (isMText) {
+            entity.textHeight = oldTextH
+            if (oldDogleg > 0) applyMLeaderDoglegLength(entity, oldDogleg)
+          }
+          notifyModified(db, entity)
+        }
+      })
+    } else if (entity instanceof AcDbLeader) {
+      const before = getEffectiveLeaderScales(entity)
+      const nextArrow = roundSize(before.arrowSize)
+      const nextText = roundSize(before.dimTextHeight)
+      actions.push({
+        entity,
+        apply() {
+          setLeaderStyleOverrideValues(entity, {
+            arrowSize: nextArrow,
+            dimTextHeight: nextText
+          })
+          notifyModified(db, entity)
+        },
+        revert() {
+          setLeaderStyleOverrideValues(entity, {
+            arrowSize: before.arrowSize,
+            dimTextHeight: before.dimTextHeight
+          })
+          notifyModified(db, entity)
+        }
+      })
+    } else if (entity instanceof AcDbDimension) {
+      const before = getEffectiveDimensionScales(entity)
+      const nextArrow = roundSize(before.arrowSize)
+      const nextText = roundSize(before.dimTextHeight)
+      actions.push({
+        entity,
+        apply() {
+          setDimensionStyleOverrideValues(entity, {
+            arrowSize: nextArrow,
+            dimTextHeight: nextText
+          })
+          finalizeDimensionAfterAppend(entity)
+          notifyModified(db, entity)
+        },
+        revert() {
+          setDimensionStyleOverrideValues(entity, {
+            arrowSize: before.arrowSize,
+            dimTextHeight: before.dimTextHeight
+          })
+          finalizeDimensionAfterAppend(entity)
+          notifyModified(db, entity)
+        }
+      })
+    }
+  }
+
+  const pct = Math.round((factor - 1) * 100)
+  const sign = pct >= 0 ? `+${pct}%` : `${pct}%`
+  return {
+    affectedEntities: actions.map((a) => a.entity),
+    count: actions.length,
+    command: {
+      label: `Resize ${actions.length} arrow/leader(s) (${sign})`,
       execute() {
         for (const a of actions) a.apply()
       },

@@ -71,9 +71,10 @@ export interface EntityEditableFields {
   textStyle?: string
   posX?: number
   posY?: number
-  // DIMENSION / MLEADER / ARROW scaling
+  // DIMENSION / MLEADER / ARROW / LEADER scaling
   arrowSize?: number
   isArrowOnly?: boolean
+  doglegLength?: number
   dimScale?: number
   dimTextHeight?: number
   dimTextOverride?: string
@@ -103,6 +104,7 @@ export interface EntityPropertyPatch {
   posX?: number
   posY?: number
   arrowSize?: number
+  doglegLength?: number
   dimScale?: number
   dimTextHeight?: number
   dimTextOverride?: string
@@ -393,7 +395,10 @@ export interface CadEngineAdapter {
   filletLines(idA: string, pickA: Point2D, idB: string, pickB: Point2D, radius: number): { ok: boolean; reason?: string }
   stretchByCrossingWindow(box: BoundingBox2D, dx: number, dy: number): number
   getStretchPreviewShapes(box: BoundingBox2D): PreviewShape[]
+  directStretchEntities(ids: string[], grabPoint: Point2D, dx: number, dy: number): number
+  getDirectStretchPreviewShapes(ids: string[], grabPoint: Point2D, dx: number, dy: number): PreviewShape[]
   matchEntityProperties(sourceId: string, targetId: string): boolean
+  scaleArrowsAndLeaders(scope: 'selected' | 'all', factor: number): number
   deleteEntities(ids: string[]): number
   // Annotation & Dimension commands (native MLightCAD entities, reversible via Undo/Redo)
   drawArrow(tailPoint: Point2D, headPoint: Point2D, arrowSize?: number, layer?: string): string

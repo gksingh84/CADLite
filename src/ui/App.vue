@@ -285,6 +285,10 @@ const dragState = ref<{
   baseWorld: Point2D
   ghostShapes: PreviewShape[]
 } | null>(null)
+const stretchDragState = ref<{
+  ids: string[]
+  grabWorld: Point2D
+} | null>(null)
 const cmdGhostShapes = ref<PreviewShape[]>([])
 const viewTick = ref(0)
 
@@ -440,6 +444,14 @@ const previewSvgShapes = computed(() => {
         color: dragCopyMode.value ? '#38bdf8' : '#22c55e'
       })
     }
+  } else if (stretchDragState.value) {
+    // 1b) Simplified direct click-and-drag STRETCH preview
+    const grab = stretchDragState.value.grabWorld
+    const hover = effectiveOrtho.value ? applyOrthoConstraint(grab, rawHover) : rawHover
+    const dx = hover.x - grab.x
+    const dy = hover.y - grab.y
+    worldShapes.push({ kind: 'line', points: [grab, hover], dashed: true, color: '#22c55e' })
+    worldShapes.push(...engine.getDirectStretchPreviewShapes(stretchDragState.value.ids, grab, dx, dy))
   } else if (activeCmd.value) {
     // 2) Draw/Modify command rubber-band + live transformed entity ghosts
     const base = activeCmd.value.points[activeCmd.value.points.length - 1] ?? null
@@ -464,21 +476,6 @@ const previewSvgShapes = computed(() => {
         for (const s of cmdGhostShapes.value) {
           worldShapes.push({ ...mirrorPreviewShape(s, p0, hover), color: '#f59e0b' })
         }
-      }
-    } else if (activeCmd.value.id === 'STRETCH' && activeCmd.value.points.length === 3 && cmdGhostShapes.value.length > 0) {
-      const box = normalizeBox2D(activeCmd.value.points[0], activeCmd.value.points[1])
-      const base = activeCmd.value.points[2]
-      const dx = hover.x - base.x
-      const dy = hover.y - base.y
-      const inBox = (pt: Point2D) =>
-        pt.x >= box.minX - 1e-6 && pt.x <= box.maxX + 1e-6 && pt.y >= box.minY - 1e-6 && pt.y <= box.maxY + 1e-6
-      for (const s of cmdGhostShapes.value) {
-        worldShapes.push({
-          ...s,
-          points: s.points?.map((pt) => (inBox(pt) ? { x: pt.x + dx, y: pt.y + dy } : pt)),
-          center: s.center && inBox(s.center) ? { x: s.center.x + dx, y: s.center.y + dy } : s.center,
-          color: '#22c55e'
-        })
       }
     }
   }
@@ -1013,6 +1010,7 @@ function cancelActiveCommand() {
   zoomDragStart.value = null
   zoomDragCurrent.value = null
   dragState.value = null
+  stretchDragState.value = null
   cmdGhostShapes.value = []
   activeSnap.value = null
   measureAnchorScreen.value = null
@@ -1309,7 +1307,12 @@ function handleApplyProperties() {
       patch.textContent = d.textContent ?? ''
       patch.textHeight = Number(d.textHeight)
       patch.textStyle = d.textStyle
+      if (d.doglegLength !== undefined) patch.doglegLength = Number(d.doglegLength)
     }
+  } else if (d.type === 'LEADER') {
+    patch.arrowSize = Number(d.arrowSize)
+    patch.dimScale = Number(d.dimScale)
+    patch.dimTextHeight = Number(d.dimTextHeight)
   } else if (d.type === 'HATCH') {
     patch.hatchPattern = d.hatchPattern || 'ANSI31'
     patch.hatchScale = Number(d.hatchScale)
@@ -1327,6 +1330,44 @@ function handleApplyProperties() {
     cmdOutput.value = `Updated ${d.type} properties (reversible with Undo).`
     showToast(`Updated ${d.type} properties.`, 'info')
   }
+}
+
+function handleScaleArrowsAndLeaders(factor: number, scope?: 'selected' | 'all') {
+  closeMenu()
+  if (!engine || !activeInfo.value) {
+    showToast('Open or create a drawing first.', 'warning')
+    return
+  }
+  const hasSelectedArrowLeader = selection.value.some((s) =>
+    /LEADER|DIMENSION/i.test(s.type)
+  )
+  const effectiveScope: 'selected' | 'all' =
+    scope ?? (hasSelectedArrowLeader ? 'selected' : 'all')
+  const count = engine.scaleArrowsAndLeaders(effectiveScope, factor)
+  const pct = Math.round((factor - 1) * 100)
+  const sign = pct >= 0 ? `+${pct}%` : `${pct}%`
+  if (count === 0) {
+    const targetMsg = effectiveScope === 'selected' ? 'selected items' : 'current drawing'
+    cmdOutput.value = `No arrows, leaders, or dimensions found in ${targetMsg}.`
+    showToast(`No arrows, leaders, or dimensions found in ${targetMsg}.`, 'warning')
+    return
+  }
+  syncEngineSnapshots()
+  const label = effectiveScope === 'selected' ? 'selected' : 'all'
+  cmdOutput.value = `Resized ${count} ${label} arrow/leader/dimension(s) by ${sign} (Ctrl+Z to undo).`
+  showToast(`Resized ${count} arrow/leader(s) by ${sign}.`, 'info')
+}
+
+function nudgePropField(
+  field: 'arrowSize' | 'doglegLength' | 'textHeight' | 'dimScale' | 'dimTextHeight',
+  factor: number
+) {
+  const d = propDraft.value
+  if (!d) return
+  const current = Number(d[field])
+  const base = Number.isFinite(current) && current > 0 ? current : 1
+  d[field] = Math.max(0.01, Number((base * factor).toFixed(4)))
+  handleApplyProperties()
 }
 
 function startCommand(id: EditorCommandId) {
@@ -1387,10 +1428,7 @@ function handleCommandPoint(rawPoint: Point2D) {
   const pt =
     effectiveOrtho.value &&
     lastPt &&
-    (
-      ['LINE', 'POLYLINE', 'ARROW', 'MOVE', 'COPY', 'MIRROR'].includes(session.id) ||
-      (session.id === 'STRETCH' && session.points.length === 3)
-    )
+    ['LINE', 'POLYLINE', 'ARROW', 'MOVE', 'COPY', 'MIRROR'].includes(session.id)
       ? applyOrthoConstraint(lastPt, rawPoint)
       : rawPoint
 
@@ -1584,30 +1622,7 @@ function handleCommandPoint(rawPoint: Point2D) {
     }
 
     case 'STRETCH': {
-      session.points.push(pt)
-      if (session.points.length === 1) {
-        session.prompt = 'STRETCH: Click opposite corner of crossing window (green box):'
-        cmdOutput.value = session.prompt
-      } else if (session.points.length === 2) {
-        const box = normalizeBox2D(session.points[0], session.points[1])
-        cmdGhostShapes.value = engine.getStretchPreviewShapes(box)
-        session.prompt = `STRETCH (${cmdGhostShapes.value.length} item(s) matched): Click base point:`
-        cmdOutput.value = session.prompt
-      } else if (session.points.length === 3) {
-        session.prompt = 'STRETCH: Click destination point (hold Shift for straight H/V, or @dx,dy):'
-        cmdOutput.value = session.prompt
-      } else {
-        const box = normalizeBox2D(session.points[0], session.points[1])
-        const dx = pt.x - session.points[2].x
-        const dy = pt.y - session.points[2].y
-        const count = engine.stretchByCrossingWindow(box, dx, dy)
-        syncEngineSnapshots()
-        cmdOutput.value =
-          count > 0
-            ? `STRETCH: stretched ${count} object(s) (including hatches) by (${formatCoord(dx)}, ${formatCoord(dy)}).`
-            : 'STRETCH: No vertices found inside crossing window.'
-        finishActiveCommand()
-      }
+      // Handled directly via click-and-drag in onViewportPointerDown / onViewportPointerUp.
       break
     }
 
@@ -1687,6 +1702,7 @@ function handleCommandPoint(rawPoint: Point2D) {
 
 function finishActiveCommand() {
   activeCmd.value = null
+  stretchDragState.value = null
   cmdGhostShapes.value = []
   interactionMode.value = 'select'
   engine?.setInteractionMode('select')
@@ -1850,6 +1866,8 @@ function onOverlayWheel(e: WheelEvent) {
   }
   if (osnapSettings.value.enabled) {
     const lastPt =
+      stretchDragState.value?.grabWorld ??
+      dragState.value?.baseWorld ??
       activeCmd.value?.points[activeCmd.value.points.length - 1] ??
       measureSvc.getFirstPoint() ??
       undefined
@@ -1890,6 +1908,8 @@ function onViewportPointerMove(e: PointerEvent) {
 
   if (activeInfo.value && osnapSettings.value.enabled && interactionMode.value !== 'pan') {
     const lastPt =
+      stretchDragState.value?.grabWorld ??
+      dragState.value?.baseWorld ??
       activeCmd.value?.points[activeCmd.value.points.length - 1] ??
       measureSvc.getFirstPoint() ??
       undefined
@@ -1996,6 +2016,24 @@ function onViewportPointerDown(e: PointerEvent) {
 
   if (interactionMode.value === 'command' && activeCmd.value) {
     const s = activeCmd.value
+
+    if (s.id === 'STRETCH') {
+      const selectedIds = selection.value.map((item) => item.objectId)
+      let ids = selectedIds
+      if (ids.length === 0) {
+        const pickedId = engine.pickEntityAt(e.clientX, e.clientY)
+        if (!pickedId) {
+          cmdOutput.value = 'STRETCH: Click & drag directly on an object/edge, or select items first.'
+          return
+        }
+        ids = [pickedId]
+      }
+      cursorWorld.value = world
+      stretchDragState.value = { ids, grabWorld: world }
+      ;(e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId)
+      cmdOutput.value = `Dragging to stretch ${ids.length} object(s) — hold Shift for H/V, release to apply.`
+      return
+    }
 
     if (s.id === 'OFFSET') {
       if (!s.numericParam || s.numericParam <= 0) {
@@ -2169,6 +2207,31 @@ function onViewportPointerUp(e: PointerEvent) {
   if (midPanLastScreen.value && e.button === 1) {
     midPanLastScreen.value = null
     ;(e.currentTarget as HTMLElement | null)?.releasePointerCapture?.(e.pointerId)
+    return
+  }
+  if (stretchDragState.value && engine && e.button === 0) {
+    const activeStretch = stretchDragState.value
+    stretchDragState.value = null
+    ;(e.currentTarget as HTMLElement | null)?.releasePointerCapture?.(e.pointerId)
+    const grab = activeStretch.grabWorld
+    const snap = osnapSettings.value.enabled
+      ? engine.resolveOsnap(e.clientX, e.clientY, grab)
+      : null
+    const rawTarget = snap ? { x: snap.x, y: snap.y } : engine.screenToWorld(e.clientX, e.clientY)
+    if (rawTarget) {
+      shiftKeyDown.value = e.shiftKey
+      const target = effectiveOrtho.value ? applyOrthoConstraint(grab, rawTarget) : rawTarget
+      const dx = target.x - grab.x
+      const dy = target.y - grab.y
+      if (Math.hypot(dx, dy) > 1e-4) {
+        const count = engine.directStretchEntities(activeStretch.ids, grab, dx, dy)
+        syncEngineSnapshots()
+        cmdOutput.value =
+          count > 0
+            ? `STRETCH: stretched ${count} object(s) by (${formatCoord(dx)}, ${formatCoord(dy)}). Drag again or press ESC.`
+            : 'STRETCH: No stretchable geometry modified.'
+      }
+    }
     return
   }
   if (dragState.value && engine && e.button === 0) {
@@ -2678,6 +2741,12 @@ function onSubmitCommand() {
               <button class="menu-action" :disabled="!activeInfo" @click="startCommand('MLEADER')">
                 MultiLeader Callout <span class="menu-hint">MLD / LE</span>
               </button>
+              <button class="menu-action" :disabled="!activeInfo" @click="handleScaleArrowsAndLeaders(0.8)">
+                Decrease Arrow &amp; Leader Size <span class="menu-hint">−20%</span>
+              </button>
+              <button class="menu-action" :disabled="!activeInfo" @click="handleScaleArrowsAndLeaders(1.25)">
+                Increase Arrow &amp; Leader Size <span class="menu-hint">+25%</span>
+              </button>
               <div class="menu-sep"></div>
               <button class="menu-action" :disabled="!activeInfo" @click="startCommand('DIMLINEAR')">
                 Linear Dimension <span class="menu-hint">DLI</span>
@@ -2912,6 +2981,22 @@ function onSubmitCommand() {
         @click="startCommand(t.id)"
       >
         {{ t.label }}
+      </button>
+      <button
+        class="tb-btn"
+        :disabled="!activeInfo"
+        title="Decrease size of selected arrows/leaders/dimensions (or all in drawing) by 20%"
+        @click="handleScaleArrowsAndLeaders(0.8)"
+      >
+        Arr−
+      </button>
+      <button
+        class="tb-btn"
+        :disabled="!activeInfo"
+        title="Increase size of selected arrows/leaders/dimensions (or all in drawing) by 25%"
+        @click="handleScaleArrowsAndLeaders(1.25)"
+      >
+        Arr+
       </button>
       <div class="tb-sep"></div>
       <button
@@ -3202,6 +3287,7 @@ function onSubmitCommand() {
             v-if="
               interactionMode === 'select' ||
               (interactionMode === 'drag-move' && !dragState) ||
+              (activeCmd?.id === 'STRETCH' && !stretchDragState) ||
               activeCmd?.id === 'OFFSET' ||
               activeCmd?.id === 'TRIM' ||
               activeCmd?.id === 'EXTEND' ||
@@ -3229,7 +3315,7 @@ function onSubmitCommand() {
           @pointerdown.stop="onViewportPointerDown"
           @pointermove.stop="onViewportPointerMove"
           @pointerup.stop="onViewportPointerUp"
-          @pointercancel="midPanLastScreen = null; dragState = null"
+          @pointercancel="midPanLastScreen = null; dragState = null; stretchDragState = null"
         ></div>
 
         <div v-if="zoomBoxStyle" class="zoom-box" :style="zoomBoxStyle"></div>
@@ -3572,8 +3658,18 @@ function onSubmitCommand() {
                 <!-- MULTILEADER / STANDALONE ARROW -->
                 <template v-else-if="propDraft.type === 'MULTILEADER' || propDraft.type === 'MLEADER'">
                   <label>Arrow Size</label>
-                  <input v-model.number="propDraft.arrowSize" type="number" step="any" min="0.01" />
+                  <div class="size-stepper">
+                    <button type="button" class="step-btn" title="Decrease arrow size (−20%)" @click="nudgePropField('arrowSize', 0.8)">−</button>
+                    <input v-model.number="propDraft.arrowSize" type="number" step="any" min="0.01" />
+                    <button type="button" class="step-btn" title="Increase arrow size (+25%)" @click="nudgePropField('arrowSize', 1.25)">+</button>
+                  </div>
                   <template v-if="!propDraft.isArrowOnly">
+                    <label>Leader Len</label>
+                    <div class="size-stepper">
+                      <button type="button" class="step-btn" title="Shorten landing line (−20%)" @click="nudgePropField('doglegLength', 0.8)">−</button>
+                      <input v-model.number="propDraft.doglegLength" type="number" step="any" min="0" />
+                      <button type="button" class="step-btn" title="Lengthen landing line (+25%)" @click="nudgePropField('doglegLength', 1.25)">+</button>
+                    </div>
                     <label>Content</label>
                     <textarea v-model="propDraft.textContent"></textarea>
                     <label>Text Style</label>
@@ -3592,8 +3688,34 @@ function onSubmitCommand() {
                       <option v-for="ts in availableTextStyles" :key="ts" :value="ts">{{ ts }}</option>
                     </select>
                     <label>Text Height</label>
-                    <input v-model.number="propDraft.textHeight" type="number" step="any" min="0.01" />
+                    <div class="size-stepper">
+                      <button type="button" class="step-btn" title="Decrease text height (−20%)" @click="nudgePropField('textHeight', 0.8)">−</button>
+                      <input v-model.number="propDraft.textHeight" type="number" step="any" min="0.01" />
+                      <button type="button" class="step-btn" title="Increase text height (+25%)" @click="nudgePropField('textHeight', 1.25)">+</button>
+                    </div>
                   </template>
+                </template>
+
+                <!-- CLASSIC LEADER -->
+                <template v-else-if="propDraft.type === 'LEADER'">
+                  <label>Arrow Size</label>
+                  <div class="size-stepper">
+                    <button type="button" class="step-btn" title="Decrease arrow size (−20%)" @click="nudgePropField('arrowSize', 0.8)">−</button>
+                    <input v-model.number="propDraft.arrowSize" type="number" step="any" min="0.01" />
+                    <button type="button" class="step-btn" title="Increase arrow size (+25%)" @click="nudgePropField('arrowSize', 1.25)">+</button>
+                  </div>
+                  <label>Leader Scale</label>
+                  <div class="size-stepper">
+                    <button type="button" class="step-btn" title="Decrease leader scale (−20%)" @click="nudgePropField('dimScale', 0.8)">−</button>
+                    <input v-model.number="propDraft.dimScale" type="number" step="any" min="0.01" />
+                    <button type="button" class="step-btn" title="Increase leader scale (+25%)" @click="nudgePropField('dimScale', 1.25)">+</button>
+                  </div>
+                  <label>Text Height</label>
+                  <div class="size-stepper">
+                    <button type="button" class="step-btn" title="Decrease text height (−20%)" @click="nudgePropField('dimTextHeight', 0.8)">−</button>
+                    <input v-model.number="propDraft.dimTextHeight" type="number" step="any" min="0.01" />
+                    <button type="button" class="step-btn" title="Increase text height (+25%)" @click="nudgePropField('dimTextHeight', 1.25)">+</button>
+                  </div>
                 </template>
 
                 <!-- HATCH -->
@@ -3630,11 +3752,23 @@ function onSubmitCommand() {
                   "
                 >
                   <label>Arrow Size</label>
-                  <input v-model.number="propDraft.arrowSize" type="number" step="any" min="0.01" />
+                  <div class="size-stepper">
+                    <button type="button" class="step-btn" title="Decrease arrow size (−20%)" @click="nudgePropField('arrowSize', 0.8)">−</button>
+                    <input v-model.number="propDraft.arrowSize" type="number" step="any" min="0.01" />
+                    <button type="button" class="step-btn" title="Increase arrow size (+25%)" @click="nudgePropField('arrowSize', 1.25)">+</button>
+                  </div>
                   <label>Dim Scale</label>
-                  <input v-model.number="propDraft.dimScale" type="number" step="any" min="0.01" />
+                  <div class="size-stepper">
+                    <button type="button" class="step-btn" title="Decrease dim scale (−20%)" @click="nudgePropField('dimScale', 0.8)">−</button>
+                    <input v-model.number="propDraft.dimScale" type="number" step="any" min="0.01" />
+                    <button type="button" class="step-btn" title="Increase dim scale (+25%)" @click="nudgePropField('dimScale', 1.25)">+</button>
+                  </div>
                   <label>Text Height</label>
-                  <input v-model.number="propDraft.dimTextHeight" type="number" step="any" min="0.01" />
+                  <div class="size-stepper">
+                    <button type="button" class="step-btn" title="Decrease text height (−20%)" @click="nudgePropField('dimTextHeight', 0.8)">−</button>
+                    <input v-model.number="propDraft.dimTextHeight" type="number" step="any" min="0.01" />
+                    <button type="button" class="step-btn" title="Increase text height (+25%)" @click="nudgePropField('dimTextHeight', 1.25)">+</button>
+                  </div>
                   <label>Text Override</label>
                   <input v-model="propDraft.dimTextOverride" type="text" placeholder="(auto)" />
                 </template>
@@ -3662,6 +3796,25 @@ function onSubmitCommand() {
                 <span v-for="item in selection.slice(0, 12)" :key="item.objectId" class="pill">
                   {{ item.type }} ({{ item.layer }})
                 </span>
+              </div>
+              <div class="section-title">Arrows &amp; Leaders Size</div>
+              <div class="quick-resize-bar">
+                <button
+                  type="button"
+                  class="tb-btn"
+                  title="Reduce selected arrows, leaders & dimensions by 20%"
+                  @click="handleScaleArrowsAndLeaders(0.8, 'selected')"
+                >
+                  −20% Selected
+                </button>
+                <button
+                  type="button"
+                  class="tb-btn"
+                  title="Increase selected arrows, leaders & dimensions by 25%"
+                  @click="handleScaleArrowsAndLeaders(1.25, 'selected')"
+                >
+                  +25% Selected
+                </button>
               </div>
               <div class="muted">Use Modify tools (Move, Copy, Rotate, Mirror, Scale, Delete) on the active selection.</div>
             </template>

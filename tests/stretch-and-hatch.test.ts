@@ -6,7 +6,9 @@ import {
   createHatchFromEntity,
   createLineEntity,
   createRectangleEntity,
-  makeStretchCommand
+  makeDirectStretchCommand,
+  makeStretchCommand,
+  selectDirectStretchVertexIndices
 } from '../src/modules/cad-engine/entity-ops'
 
 function createDb(): AcDbDatabase {
@@ -88,5 +90,66 @@ describe('STRETCH command (geometry & hatches)', () => {
     command.undo()
     expect(h.geometricExtents.max.x).toBeCloseTo(400)
     expect(h.area).toBeCloseTo(80000)
+  })
+
+  it('selects corner, whole edge, or all vertices cleanly for simplified direct drag-stretch', () => {
+    const rectPts = [
+      { x: 0, y: 0 },
+      { x: 1000, y: 0 },
+      { x: 1000, y: 500 },
+      { x: 0, y: 500 }
+    ]
+    // Grab near middle of right edge -> moves both right corners [1, 2]
+    expect(selectDirectStretchVertexIndices(rectPts, { x: 1000, y: 250 }).sort()).toEqual([1, 2])
+    // Grab near top-right corner -> moves just corner [2]
+    expect(selectDirectStretchVertexIndices(rectPts, { x: 990, y: 490 })).toEqual([2])
+    // Grab dead center -> moves all vertices together
+    expect(selectDirectStretchVertexIndices(rectPts, { x: 500, y: 250 }).sort()).toEqual([0, 1, 2, 3])
+    // Thin bar: grabbing middle of short right edge still stretches the whole short edge [1, 2]
+    const barPts = [
+      { x: 0, y: 0 },
+      { x: 1000, y: 0 },
+      { x: 1000, y: 100 },
+      { x: 0, y: 100 }
+    ]
+    expect(selectDirectStretchVertexIndices(barPts, { x: 1000, y: 50 }).sort()).toEqual([1, 2])
+  })
+
+  it('direct drag-stretch widens RECTANGLE, HATCH, and stretches one end of a LINE with Undo', () => {
+    const db = createDb()
+    const ms = db.tables.blockTable.modelSpace
+
+    const line = createLineEntity({ x: 0, y: 0 }, { x: 1000, y: 0 })
+    const rect = createRectangleEntity({ x: 0, y: 0 }, { x: 1000, y: 500 })
+    ms.appendEntity(line)
+    ms.appendEntity(rect)
+    const hatch = createHatchFromEntity(rect, { patternName: 'ANSI31', scale: 10, colorIndex: 8 })!
+    ms.appendEntity(hatch)
+
+    const { command, count } = makeDirectStretchCommand(
+      db,
+      [line.objectId, rect.objectId, hatch.objectId],
+      { x: 1000, y: 250 },
+      400,
+      0,
+      ms
+    )
+    expect(count).toBe(3)
+    command.execute()
+
+    expect(line.startPoint.x).toBeCloseTo(0)
+    expect(line.endPoint.x).toBeCloseTo(1400)
+    expect(rect.getPoint2dAt(0).x).toBeCloseTo(0)
+    expect(rect.getPoint2dAt(1).x).toBeCloseTo(1400)
+    expect(rect.getPoint2dAt(2).x).toBeCloseTo(1400)
+    expect(hatch.geometricExtents.min.x).toBeCloseTo(0)
+    expect(hatch.geometricExtents.max.x).toBeCloseTo(1400)
+    expect(hatch.area).toBeCloseTo(700000)
+
+    command.undo()
+    expect(line.endPoint.x).toBeCloseTo(1000)
+    expect(rect.getPoint2dAt(1).x).toBeCloseTo(1000)
+    expect(hatch.geometricExtents.max.x).toBeCloseTo(1000)
+    expect(hatch.area).toBeCloseTo(500000)
   })
 })

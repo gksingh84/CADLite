@@ -151,7 +151,9 @@ export function getInitialPrompt(id: EditorCommandId, selectedCount: number): st
     case 'FILLET':
       return 'FILLET (R = 0): Select first LINE (or type R / radius value):'
     case 'STRETCH':
-      return 'STRETCH: Click first corner of crossing window (green box):'
+      return selectedCount > 0
+        ? `STRETCH (${selectedCount} selected): Click & drag anywhere to stretch (hold Shift for H/V, ESC to exit).`
+        : 'STRETCH: Drag on an item/edge to stretch it (hold Shift for H/V, ESC to exit).'
     case 'MATCHPROP':
       return selectedCount > 0
         ? 'MATCHPROP: Click destination object(s) to copy properties to (ESC to finish):'
@@ -251,13 +253,7 @@ export function buildCommandPreview(
       }
       break
     case 'STRETCH':
-      if (pts.length === 1) {
-        shapes.push({ kind: 'rect', points: [pts[0], hoverWorld], dashed: true, color: '#22c55e' })
-      } else if (pts.length === 2) {
-        shapes.push({ kind: 'rect', points: [pts[0], pts[1]], dashed: true, color: '#22c55e' })
-      } else if (pts.length === 3) {
-        shapes.push({ kind: 'line', points: [pts[2], hoverWorld], dashed: true, color: '#22c55e' })
-      }
+      // Simplified direct click-and-drag STRETCH renders live stretched previews in App.vue.
       break
     case 'MOVE':
     case 'COPY':
